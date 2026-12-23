@@ -17,11 +17,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE if os.path.isdir(os.path.join(HERE, "core")) else os.path.dirname(HERE))
+ROOT = HERE if os.path.isdir(os.path.join(HERE, "core")) else os.path.dirname(HERE)
+PACKAGES = os.path.join(ROOT, "packages")     # 系統不准安裝套件時 (例如 Muse 的雲端電腦)，numpy 裝在這裡
+sys.path.insert(0, ROOT)
+sys.path.append(PACKAGES)
 try:
     import numpy as np
 except ImportError:
-    sys.exit("需要 numpy，請先執行：python -m pip install numpy")
+    sys.exit(f'需要 numpy。請執行下面這行再試一次，它只會裝在這個資料夾，不會動到系統：\n"{sys.executable}" -m pip install --target "{PACKAGES}" numpy')
 from core import cwa, grid, ground, nowcast, point
 from core.public import Public
 

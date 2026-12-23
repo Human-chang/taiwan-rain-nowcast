@@ -10,6 +10,7 @@ description: 查臺灣某個地點現在有沒有下雨、幾點開始下、幾�
 ## 怎麼用
 
 需要 Python 3.11 以上、numpy，以及能連到 `cwaopendata.s3.ap-northeast-1.amazonaws.com`。不用帳號，不用授權碼。
+缺 numpy 時，程式會印出一行安裝指令，照著執行一次就好。它裝在這個資料夾的 `packages`，系統不准安裝套件（externally-managed-environment）也能用。
 
 ```
 python rain.py 24.75,121.75,A工地                          一個地點 (緯度在前)

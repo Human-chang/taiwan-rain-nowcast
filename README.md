@@ -85,6 +85,8 @@ python assistant/rain.py --json 24.75,121.75             # 給程式讀的格式
 python assistant/rain.py --check                         # 拿以前的預測跟雨量站對答案
 ```
 
+缺 numpy 時程式會印出安裝指令，只裝在專案資料夾裡；系統不准安裝套件（`externally-managed-environment`）的雲端環境也能用。
+
 `python -X utf8 assistant/pack.py` 會把需要的檔案包成一個 zip，解壓縮就能單獨使用。
 
 ## 給開發者

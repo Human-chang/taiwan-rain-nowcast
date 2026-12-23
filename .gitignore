@@ -16,6 +16,7 @@ WingLightRain.json
 
 # 產生的檔案
 __pycache__/
+packages/
 .venv/
 build/
 dist/
