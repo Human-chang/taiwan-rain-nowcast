@@ -511,6 +511,11 @@ class PastRain(unittest.TestCase):
         files = {at(20, h): 1.0 for h in range(1, 25)}
         d = self.look(self.client(codis=False, files=files), first=at(20, 0).date())       # CODiS 連不上，最近的日子改用公開檔
         self.assertEqual((d["source"], d["stations"][0]["days"][0]["total"]), ("open_data", 24.0))
+        self.assertIn("注意：連不上。這次改用公開雨量檔", past.text(d))                      # 換了來源要說原因
+        d = self.look(self.client(files=files), first=at(20, 0).date())                    # CODiS 連得上，但沒有這一天
+        self.assertEqual(d["source"], "open_data")
+        self.assertIn("沒有附近的站", d["note"])
+        self.assertIsNone(self.look(self.client([0.0] * 24))["note"])
         with self.assertRaises(cwa.CwaError):
             self.look(self.client(codis=False, files=files), first=datetime(2026, 11, 1).date())
 

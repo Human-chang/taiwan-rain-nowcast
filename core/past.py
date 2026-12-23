@@ -38,14 +38,14 @@ def look(client, places, first, last, now):
         if first < last or (today - first).days > KEPT_DAYS:
             raise
         try:
-            return _open_data(client, places, first, now)
+            return [{**d, "note": f"{str(e).rstrip('。')}。這次改用公開雨量檔，只有最近約 {KEPT_DAYS} 天。"} for d in _open_data(client, places, first, now)]
         except cwa.CwaError:
             raise e from None                                    # 兩邊都不行，說原本的原因
     if first == last and (today - first).days <= KEPT_DAYS:      # 剛過午夜，昨天的可能還沒上架
         redo = [k for k, d in enumerate(out) if not d["stations"]]
         try:
             for k, d in zip(redo, _open_data(client, [places[k] for k in redo], first, now) if redo else []):
-                out[k] = d
+                out[k] = {**d, "note": "CODiS 沒有附近的站這一天的資料，這次改用公開雨量檔。"}
         except cwa.CwaError:
             pass                                                 # 公開檔也沒有，就回答查不到
     return out
@@ -168,7 +168,7 @@ def _result(p, first, last, ends, stations, source):
         rows.append({"id": s["id"], "name": s["name"], "km": round(s["km"], 1), "days": days, "hours": hours})
     return {"format": 1, "name": p["name"], "lat": p["lat"], "lon": p["lon"], "from": first.isoformat(), "to": last.isoformat(),
             "asked": p["at"] and iso(p["at"]), "rained": _rained([[v.get(t, (None, False)) for t in ends] for _, v in stations]),
-            "stations": rows, "source": source}
+            "stations": rows, "source": source, "note": None}
 
 
 def _day(a, value):
@@ -212,7 +212,7 @@ def text(d):
     where = lambda s: f"{s['name']}（{s['km']} 公里）"
     when = d["from"] + (f" {d['asked'][11:16]}" if d["asked"] else f"～{d['to']}" if d["to"] != d["from"] else "")
     if not d["stations"]:
-        return f"【{d['name']}】{when} 查不到：{NEAR_KM} 公里內沒有那時候的雨量資料"
+        return f"【{d['name']}】{when} 查不到：{NEAR_KM} 公里內沒有那時候的雨量資料" + (f"\n注意：{d['note']}" if d["note"] else "")
     rows = [f"【{d['name']}】{when} {SAY[d['rained']]}"]
     if d["asked"]:
         rows.append(f"{span(d['stations'][0]['hours'][0])} 的雨量：" + "、".join(
@@ -246,4 +246,6 @@ def text(d):
         if others:
             rows.append("後面是附近的站：" + "、".join(map(where, others)))
     rows.append(f"資料來源：{SOURCES[d['source']]}")
+    if d["note"]:
+        rows.append(f"注意：{d['note']}")
     return "\n".join(rows)
