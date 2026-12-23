@@ -2,6 +2,7 @@
 
 授權碼只留在這一層：不寫進記錄、不出現在錯誤訊息、不傳給網頁。
 """
+import http.client
 import json
 import os
 import re
@@ -107,7 +108,7 @@ class Client:
             if e.code in (401, 403):
                 raise CwaError("氣象署不接受這組授權碼，請檢查「授權碼.txt」。") from None
             raise CwaError(f"氣象署伺服器回應錯誤（HTTP {e.code}），稍後會自動再試。") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
             # 原始例外可能帶著網址 (含授權碼)，不往外傳
             raise CwaError("連不上氣象署，請檢查網路；稍後會自動再試。") from None
 

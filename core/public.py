@@ -2,18 +2,37 @@
 
 只下載需要的緯度範圍：雷達檔每個數值固定 10 個字加一個逗號，算得出每一列在檔案的哪裡。
 """
+import http.client
+import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import numpy as np
 
 from . import cwa, grid
 
-BUCKET = "https://cwaopendata.s3.ap-northeast-1.amazonaws.com/"
+HOST = "cwaopendata.s3.ap-northeast-1.amazonaws.com"
+BUCKET = f"https://{HOST}/"
 WIDTH = 11
+
+
+def whole(data, path, first, last):
+    """內容有沒有收完：取一段時長度要剛好；整個檔案時結尾要跟開頭成對。"""
+    if first is not None:
+        return len(data) == last - first + 1
+    if path.endswith(".json"):
+        try:
+            json.loads(data)
+            return True
+        except ValueError:
+            return False
+    end = re.search(rb"</([\w:]+)>\s*$", data[-200:])
+    return bool(end) and re.search(rb"<" + end[1] + rb"[\s>]", data[:500]) is not None
 
 
 class Public(cwa.Client):
@@ -22,18 +41,39 @@ class Public(cwa.Client):
         self.received = 0
 
     def fetch(self, path, first=None, last=None):
+        """抓一個檔案，或其中 first～last 的位元組。只會回傳完整的內容，斷在一半的會重抓。"""
         head = {"User-Agent": "Mozilla/5.0"}
         if first is not None:
             head["Range"] = f"bytes={first}-{last}"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(BUCKET + path, headers=head), timeout=45, context=self._ctx) as r:
-                data = r.read()
-        except urllib.error.HTTPError as e:
-            raise cwa.CwaError(f"氣象署公開資料讀不到（HTTP {e.code}）。") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise cwa.CwaError("連不上氣象署的公開資料（cwaopendata.s3.ap-northeast-1.amazonaws.com），請檢查網路或允許連到這個網址。") from None
-        self.received += len(data)
-        return data
+        began, reached = time.monotonic(), False
+        for wait in (1, 2, None):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(BUCKET + path, headers=head), timeout=45, context=self._ctx) as r:
+                    reached = True
+                    try:
+                        data = r.read()
+                    except http.client.IncompleteRead as e:      # 有些代理伺服器不送結束記號，內容其實是完整的
+                        data = e.partial
+                    if first is not None and r.status == 200:    # 不理會 Range，整個檔案都給了
+                        data = data[first: last + 1]
+                if whole(data, path, first, last):
+                    self.received += len(data)
+                    return data
+                why = "下載的內容不完整"
+            except urllib.error.HTTPError as e:
+                reached, why = True, f"HTTP {e.code}"
+                if e.code == 403:
+                    why += f"，可能是這個環境不准連到 {HOST}"
+                if e.code < 500 and e.code != 429:
+                    break
+            except (urllib.error.URLError, http.client.HTTPException, OSError):
+                why = ""
+            if wait is None or time.monotonic() - began > 20:
+                break
+            time.sleep(wait)
+        error = cwa.CwaError(f"氣象署公開資料讀不到（{why}）。" if why else f"連不上氣象署的公開資料（{HOST}），請檢查網路或允許連到這個網址。")
+        error.reached = reached
+        raise error
 
     def _get(self, path, **_):
         return self.fetch("Observation/" + path.rsplit("/", 1)[1] + ".json")          # gauges() 用
@@ -42,11 +82,30 @@ class Public(cwa.Client):
         until = until or datetime.now(cwa.TZ)
         first = until - timedelta(hours=hours)
         found = set()
-        for day in {first.date(), until.date()}:
-            text = self.fetch(f"?list-type=2&prefix=history/Observation/{day:%Y%m%d}"
-                              + (f"&start-after=history/Observation/{first:%Y%m%d%H%M}" if day == first.date() else "")).decode()
-            found |= set(re.findall(r"/(\d{12})compref_mosaic\.xml<", text))
+        try:
+            for day in {first.date(), until.date()}:
+                text = self.fetch(f"?list-type=2&prefix=history/Observation/{day:%Y%m%d}"
+                                  + (f"&start-after=history/Observation/{first:%Y%m%d%H%M}" if day == first.date() else "")).decode()
+                found |= set(re.findall(r"/(\d{12})compref_mosaic\.xml<", text))
+        except cwa.CwaError as e:
+            if not e.reached:
+                raise
+            found = self._probe(until, hours)                    # 連得到但拿不到清單：每 10 分鐘一張，直接試
+            if not found:
+                raise
         return sorted(t for t in (datetime.strptime(s, "%Y%m%d%H%M").replace(tzinfo=cwa.TZ) for s in found) if first <= t <= until)
+
+    def _probe(self, until, hours):
+        last = until.replace(minute=until.minute // 10 * 10, second=0, microsecond=0)
+
+        def there(t):
+            try:
+                self.fetch(f"history/Observation/{t:%Y%m%d%H%M}compref_mosaic.xml", 0, 15)
+                return f"{t:%Y%m%d%H%M}"
+            except cwa.CwaError:
+                return None
+        with ThreadPoolExecutor(5) as pool:
+            return set(pool.map(there, [last - cwa.STEP * k for k in range(int(hours * 6) + 1)])) - {None}
 
     def band(self, t, y0, y1):
         """第 y0～y1 列的回波，其他列當作沒有資料。"""

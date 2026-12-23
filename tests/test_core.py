@@ -1,11 +1,14 @@
 """python -X utf8 -m unittest discover tests      只用程式產生的假資料，不連網。"""
+import http.server
 import io
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -13,7 +16,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import main
-from core import cwa, grid, ground, nowcast, point, render
+from core import cwa, grid, ground, nowcast, point, public, render
 
 main.LOG = os.path.join(tempfile.mkdtemp(), "test.log")      # 不寫進正式的記錄檔
 T0 = datetime(2026, 12, 23, 9, 0, tzinfo=cwa.TZ)
@@ -207,6 +210,78 @@ class Outlook(unittest.TestCase):
         for name in ("START", "START_RADAR", "SLOT", "SLOT_RADAR"):
             found = re.search(rf" {name} = \{{([^}}]+)\}}", java)[1]
             self.assertEqual(tuple(float(v) for v in found.split(",")), getattr(point, name))
+
+
+class BadNetwork(unittest.TestCase):
+    """免授權碼的下載：雲端助理的代理伺服器會少送結束記號，或傳到一半就斷。"""
+    LIST = ("<ListBucketResult><Contents><Key>history/Observation/202612230850compref_mosaic.xml</Key></Contents>"
+            "<Contents><Key>history/Observation/202612230840compref_mosaic.xml</Key></Contents></ListBucketResult>").encode()
+
+    def setUp(self):
+        test = self
+        self.asked, self.reply = [], None
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                test.asked.append(self.path)
+                status, body, how = test.reply(self.path, len(test.asked))
+                self.send_response(status)
+                self.send_header("Connection", "close")
+                if how == "no-end":                              # 分段傳送，但沒有最後的結束記號
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(body), body))
+                else:                                            # how：宣稱的長度比實際多幾個字
+                    self.send_header("Content-Length", str(len(body) + how))
+                    self.end_headers()
+                    self.wfile.write(body)
+                self.close_connection = True
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        for p in (mock.patch.object(public, "BUCKET", f"http://127.0.0.1:{self.server.server_port}/"), mock.patch.object(public.time, "sleep")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = public.Public(tempfile.mkdtemp())
+
+    def times(self):
+        return [t.strftime("%H:%M") for t in self.client.list_times(0.5, T0)]
+
+    def test_complete_list_without_end_mark(self):
+        self.reply = lambda path, n: (200, self.LIST, "no-end")
+        self.assertEqual(self.times(), ["08:40", "08:50"])
+        self.assertEqual(len(self.asked), 1)
+
+    def test_cut_list_is_fetched_again(self):
+        self.reply = lambda path, n: (200, self.LIST[:150] if n == 1 else self.LIST, "no-end")
+        self.assertEqual(self.times(), ["08:40", "08:50"])
+        self.assertEqual(len(self.asked), 2)
+
+    def test_no_list_then_try_each_time(self):
+        self.reply = lambda path, n: ((200, self.LIST[:150], "no-end") if "list-type" in path
+                                      else (206, b"x" * 16, 0) if "0850" in path or "0840" in path else (404, b"", 0))
+        self.assertEqual(self.times(), ["08:40", "08:50"])
+
+    def test_cut_piece_is_never_used(self):
+        self.reply = lambda path, n: (206, b"12345", 5)
+        with self.assertRaisesRegex(cwa.CwaError, "不完整"):
+            self.client.fetch("a.xml", 0, 9)
+        self.assertEqual(len(self.asked), 3)
+
+    def test_range_ignored(self):
+        self.reply = lambda path, n: (200, b"0123456789", 0)
+        self.assertEqual(self.client.fetch("a.xml", 2, 5), b"2345")
+
+    def test_blocked(self):
+        self.reply = lambda path, n: (403, b"", 0)
+        with self.assertRaisesRegex(cwa.CwaError, "HTTP 403.*不准連到"):
+            self.times()
 
 
 class Data(unittest.TestCase):
