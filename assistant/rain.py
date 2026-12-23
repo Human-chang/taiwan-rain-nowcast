@@ -1,9 +1,11 @@
-"""臺灣某個地點現在有沒有雨、幾點開始、幾點停。不用授權碼。
+"""臺灣某個地點現在有沒有雨、幾點開始、幾點停，也能查過去的雨量。不用授權碼。
 
     python rain.py 24.75,121.75                       一個地點
     python rain.py 24.75,121.75,A工地 25.04,121.51,B工地      多個地點
     python rain.py 24.75,121.75,A工地@14:30           另外問 14:30 前後半小時的機率 (三小時內)
     python rain.py --json 24.75,121.75                給程式讀的格式
+    python rain.py --past 2026-12-17 24.75,121.75     過去某一天的雨量；地點加 @14:30 就查那個時刻
+    python rain.py --past 2026-12-01~2026-12-17 …     一段日期，每天一列
     python rain.py --check                            拿以前的預測跟雨量站對答案
     python rain.py --log 檔案 …                       紀錄改存到別的地方，--check 也要加同樣的 --log
 
@@ -26,7 +28,7 @@ try:
     import numpy as np
 except ImportError:
     sys.exit(f'需要 numpy。請執行下面這行再試一次，它只會裝在這個資料夾，不會動到系統：\n"{sys.executable}" -m pip install --target "{PACKAGES}" numpy')
-from core import cwa, grid, ground, nowcast, point
+from core import cwa, grid, ground, nowcast, past, point
 from core.public import Public
 
 LOG = os.path.join(HERE, "rain_log.jsonl")
@@ -168,12 +170,21 @@ def save(out, path):
         return False
 
 
+def days(text):
+    try:
+        v = [datetime.strptime(s.strip().replace("/", "-"), "%Y-%m-%d").date() for s in text.split("~")]
+        return v[0], v[-1]
+    except ValueError:
+        sys.exit(f"看不懂日期「{text}」。格式是西元 年-月-日，例如 2026-12-17，或 2026-12-01~2026-12-17。")
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("places", nargs="*", metavar="緯度,經度[,名稱][@時:分]")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--past", metavar="日期")
     ap.add_argument("--log", metavar="檔案")
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--check", action="store_true")
@@ -188,6 +199,12 @@ def main():
             return check(client, log)
         if not a.places:
             ap.error("請給地點，例如 24.75,121.75")
+        if a.past:
+            first, last = days(a.past)
+            t = datetime(first.year, first.month, first.day, tzinfo=cwa.TZ)
+            out = past.look(client, [place(p, t) for p in a.places], first, last, now)
+            print(json.dumps(out, ensure_ascii=False, indent=1) if a.json else "\n\n".join(past.text(d) for d in out))
+            return
         out = look([place(p, now) for p in a.places], now, client)
         client.prune()
     except cwa.CwaError as e:

@@ -17,7 +17,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import main
-from core import cwa, grid, ground, nowcast, point, public, render
+from core import cwa, grid, ground, nowcast, past, point, public, render
 
 main.LOG = os.path.join(tempfile.mkdtemp(), "test.log")      # 不寫進正式的記錄檔
 T0 = datetime(2026, 12, 23, 9, 0, tzinfo=cwa.TZ)
@@ -352,6 +352,10 @@ class BadNetwork(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.do_GET()
+
             def do_GET(self):
                 test.asked.append(self.path)
                 status, body, how = test.reply(self.path, len(test.asked))
@@ -403,10 +407,127 @@ class BadNetwork(unittest.TestCase):
         self.reply = lambda path, n: (200, b"0123456789", 0)
         self.assertEqual(self.client.fetch("a.xml", 2, 5), b"2345")
 
+    def test_past_rain_uses_the_same_care(self):
+        full = b'{"code":200,"data":[]}'
+        self.reply = lambda path, n: (200, full[:9] if n == 1 else full, "no-end")
+        with mock.patch.object(public, "CODIS", public.BUCKET):
+            self.assertEqual(self.client.codis("station", stn_ID="1")["data"], [])
+        self.assertEqual(len(self.asked), 2)
+
     def test_blocked(self):
         self.reply = lambda path, n: (403, b"", 0)
         with self.assertRaisesRegex(cwa.CwaError, "HTTP 403.*不准連到"):
             self.times()
+
+
+class PastRain(unittest.TestCase):
+    """過去的雨量：缺資料不能當成沒下雨，時間不能差一小時。"""
+    NOW = datetime(2026, 12, 23, 14, 25, tzinfo=cwa.TZ)
+    DAY = datetime(2026, 12, 10).date()
+
+    def client(self, near=None, far=None, codis=True, files=None):
+        """near、far：24 個整點小時的 CODiS 數值。files：{時刻: 近站前一小時雨量}。"""
+        table = {"N": near, "F": far, "OLD": [9] * 24}
+        item = lambda sid, lat, end="": {"stationID": sid, "stationName": sid + "站", "longitude": 121.0, "latitude": lat, "stationStartDate": "2010-01-01", "stationEndDate": end}
+
+        def ask(path, **form):
+            if not codis:
+                raise cwa.CwaError("連不上")
+            if path == "station_list":
+                return {"data": [{"stationAttribute": "cwb", "item": [item("N", 24.01), item("OLD", 24.0, "2015-01-01"), item("AWAY", 24.5)]},
+                                 {"stationAttribute": "auto", "item": [item("F", 24.05)]}]}
+            self.assertEqual(form["stn_type"], "auto_F" if form["stn_ID"] == "F" else "cwb")
+            v, out = table[form["stn_ID"]], []
+            t, end = (datetime.fromisoformat(form[k]) for k in ("start", "end"))
+            while v and t < end:
+                out += [{"DataTime": (t + timedelta(hours=k + 1) if k < 23 else t + timedelta(hours=23, minutes=59)).isoformat(),
+                         "Precipitation": {"Accumulation": mm}} for k, mm in enumerate(v)]
+                t += timedelta(days=1)
+            return {"data": [{"dts": out}] if out else []}
+
+        def rows(t):
+            if files is None or t not in files:
+                raise cwa.CwaError("HTTP 404")
+            return {"N": ("N站", 121.0, 24.01, 0.0, files[t])}
+        return mock.Mock(codis=mock.Mock(side_effect=ask), rain_rows=mock.Mock(side_effect=rows))
+
+    def look(self, client, at=None, first=None, last=None):
+        first = first or self.DAY
+        t = at and datetime(first.year, first.month, first.day, *at, tzinfo=cwa.TZ)
+        d = past.look(client, [{"name": "甲", "lat": 24.0, "lon": 121.0, "at": t}], first, last or first, self.NOW)[0]
+        json.dumps(d)
+        past.text(d)
+        return d
+
+    def test_day(self):
+        v = [0.0] * 24
+        v[11], v[12], v[14], v[20], v[23] = 1.0, 2.5, 3.0, -9.8, 0.5       # 11～12 時、12～13 時、14～15 時、雨跡、23～24 時
+        d = self.look(self.client(v, [0.0] * 24))
+        s = d["stations"][0]
+        self.assertEqual([x["id"] for x in d["stations"]], ["N", "F"])      # 停用的、太遠的都不用
+        self.assertEqual({k: s["days"][0][k] for k in ("am", "pm", "total", "max_1h", "missing_hours", "trace_hours")},
+                         {"am": 1.0, "pm": 6.0, "total": 7.0, "max_1h": 3.0, "missing_hours": 0, "trace_hours": 1})
+        self.assertEqual(s["days"][0]["max_1h_time"], {"from": "2026-12-10T14:00+08:00", "to": "2026-12-10T15:00+08:00"})
+        self.assertEqual((len(s["hours"]), s["hours"][-1]["to"], s["hours"][-1]["mm"]), (24, "2026-12-11T00:00+08:00", 0.5))
+        self.assertIn("有雨的時段：11:00～13:00、14:00～15:00、23:00～24:00", past.text(d))
+
+    def test_moment(self):
+        v = [0.0] * 24
+        v[14] = 3.0                                                        # 14～15 時
+        for at, rained in (((13, 59), "no"), ((14, 0), "yes"), ((14, 59), "yes"), ((15, 0), "no")):
+            d = self.look(self.client(v), at)
+            self.assertEqual((d["rained"], len(d["stations"][0]["hours"]), d["stations"][0]["days"]), (rained, 1, []), at)
+        v[14] = -9.8
+        self.assertEqual(self.look(self.client(v), (14, 30))["rained"], "trace")
+
+    def test_missing_is_not_dry(self):
+        gap = [0.0] * 20 + [-999.6, -9.5, None, 0.0]
+        d = self.look(self.client(gap))
+        self.assertEqual((d["rained"], d["stations"][0]["days"][0]["missing_hours"]), ("unknown", 3))
+        self.assertIn("缺 3 小時", past.text(d))
+        self.assertEqual(self.look(self.client(gap, [0.0] * 24))["rained"], "no")                  # 有另一站是完整的
+        self.assertEqual(self.look(self.client([0.0] * 24, [1.0] * 24))["rained"], "maybe")        # 只有附近的站有雨
+        d = self.look(self.client([-999.6] * 24))
+        self.assertEqual((d["rained"], d["stations"]), ("unknown", []))
+        self.assertIn("查不到", past.text(d))
+
+    def test_range(self):
+        d = self.look(self.client([0.5] * 24), first=datetime(2026, 10, 1).date(), last=datetime(2026, 12, 10).date())
+        s = d["stations"][0]
+        self.assertEqual((len(s["days"]), s["hours"], {x["total"] for x in s["days"]}), (71, [], {12.0}))
+        self.assertEqual((s["days"][0]["date"], s["days"][-1]["date"]), ("2026-10-01", "2026-12-10"))
+
+    def test_today_and_fallback(self):
+        at = lambda d, h, m=0: datetime(2026, 12, d, tzinfo=cwa.TZ) + timedelta(hours=h, minutes=m)
+        today = {at(23, h): 0.0 for h in range(1, 15)} | {at(23, 13): 2.0, at(23, 14, 10): 0.5}
+        c = self.client([9.0] * 24, files=today)
+        d = self.look(c, first=self.NOW.date())
+        self.assertEqual((d["source"], len(d["stations"][0]["hours"]), d["stations"][0]["days"][0]["total"]), ("open_data", 14, 2.0))
+        c.codis.assert_not_called()
+        d = self.look(c, (14, 5), first=self.NOW.date())                   # 這個小時還沒過完，用到最新一份的前 60 分鐘
+        self.assertEqual(d["stations"][0]["hours"][0]["to"], "2026-12-23T14:10+08:00")
+        with self.assertRaisesRegex(cwa.CwaError, "還沒有資料"):
+            self.look(c, (14, 20), first=self.NOW.date())
+        files = {at(20, h): 1.0 for h in range(1, 25)}
+        d = self.look(self.client(codis=False, files=files), first=at(20, 0).date())       # CODiS 連不上，最近的日子改用公開檔
+        self.assertEqual((d["source"], d["stations"][0]["days"][0]["total"]), ("open_data", 24.0))
+        with self.assertRaises(cwa.CwaError):
+            self.look(self.client(codis=False, files=files), first=datetime(2026, 11, 1).date())
+
+    def test_bad_dates(self):
+        d = lambda *v: datetime(2026, *v).date()
+        for first, last, at, say in ((d(12, 24), d(12, 24), None, "還沒到"), (d(12, 20), d(12, 23), None, "昨天"), (d(12, 9), d(12, 8), None, "由早到晚"),
+                                     (d(12, 8), d(12, 9), (9, 0), "只能查一天")):
+            with self.assertRaisesRegex(cwa.CwaError, say):
+                self.look(self.client([0.0] * 24), at, first, last)
+
+    def test_example_in_manual(self):
+        with open(os.path.join(ROOT, "assistant", "SKILL.md"), encoding="utf-8") as f:
+            example = json.loads(re.findall(r"```json\n(.+?)```", f.read(), re.S)[1])[0]
+        d = self.look(self.client([1.0] * 24))
+        a, b = example["stations"][0], d["stations"][0]
+        for x, y in ((example, d), (a, b), (a["days"][0], b["days"][0]), (a["hours"][0], b["hours"][0])):
+            self.assertEqual(list(x), list(y))
 
 
 class Data(unittest.TestCase):

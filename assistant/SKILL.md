@@ -1,6 +1,6 @@
 ---
 name: taiwan-rain-nowcast
-description: 查臺灣某個地點現在有沒有下雨、幾點開始下、幾點停，以及三小時內的下雨機率。使用者問「等下會不會下雨」「幾點開始下」「雨什麼時候停」「要不要帶傘」「工地、行程、路上會不會遇到雨」，或要你在下雨前提醒時使用。只適用臺灣和鄰近海域、三小時以內。Short-term (0-3 h) rain nowcast for Taiwan from CWA radar and rain gauges.
+description: 查臺灣某個地點現在有沒有下雨、幾點開始下、幾點停，以及三小時內的下雨機率。使用者問「等下會不會下雨」「幾點開始下」「雨什麼時候停」「要不要帶傘」「工地、行程、路上會不會遇到雨」，或要你在下雨前提醒時使用。也能查過去某天、某個時刻有沒有下雨、下了多少（工地雨量紀錄、工期佐證）。只適用臺灣和鄰近海域，預測只到三小時。Short-term (0-3 h) rain nowcast and past gauge rainfall for Taiwan, from CWA radar and rain gauges.
 ---
 
 # 臺灣三小時內下雨推估
@@ -9,7 +9,7 @@ description: 查臺灣某個地點現在有沒有下雨、幾點開始下、幾�
 
 ## 怎麼用
 
-需要 Python 3.11 以上、numpy，以及能連到 `cwaopendata.s3.ap-northeast-1.amazonaws.com`。不用帳號，不用授權碼。
+需要 Python 3.11 以上、numpy，以及能連到 `cwaopendata.s3.ap-northeast-1.amazonaws.com`（查過去的雨量還要 `codis.cwa.gov.tw`）。不用帳號，不用授權碼。
 缺 numpy 時，程式會印出一行安裝指令，照著執行一次就好。它裝在這個資料夾的 `packages`，系統不准安裝套件（externally-managed-environment）也能用。
 安裝時如果看到「scipy … requires numpy」的警告，不用理會：這個工具沒有用到 scipy，裝在 `packages` 的 numpy 也只有它會用。
 
@@ -18,6 +18,7 @@ python rain.py 24.75,121.75,A工地                          一個地點 (緯�
 python rain.py 24.75,121.75,A工地 25.04,121.51,B工地       多個地點一次查，比較省流量
 python rain.py 24.75,121.75,A工地@14:30                    另外問 14:30 前後半小時的機率
 python rain.py --json 24.75,121.75                         給程式讀的固定格式，見下方
+python rain.py --past 2026-12-17 24.75,121.75,A工地        過去某一天的雨量，見「過去有沒有下雨」
 python rain.py --check                                     拿以前的預測跟雨量站對答案
 python rain.py --log 資料夾/rain_log.jsonl …               紀錄存到別的地方，--check 也要加同樣的 --log
 ```
@@ -78,6 +79,58 @@ python rain.py --log 資料夾/rain_log.jsonl …               紀錄存到別�
 | `title`、`detail`、`now`、`start`、`stop` | 給人看的文字，用字以後可能會改，**程式不要拿來判斷** |
 
 時間都是臺灣時間（ISO 8601）。執行失敗時不會輸出 JSON，錯誤說明在 stderr，結束代碼不是 0。
+
+## 過去有沒有下雨（`--past`）
+
+```
+python rain.py --past 2026-12-17 24.75,121.75,A工地               那一天每小時的雨量
+python rain.py --past 2026-12-17 24.75,121.75,A工地@14:30         那天 14:30 有沒有下雨
+python rain.py --past 2026-12-01~2026-12-17 24.75,121.75,A工地    一段日期，每天一列，最多 366 天
+```
+
+這是雨量站實際量到的，不是推估。列出 15 公里內最近的三站，一樣可以一次查多個地點、加 `--json`。日期用西元。
+
+- **能查多久以前**：附近的站哪一年設，原則上就能查到哪一年。昨天以前查氣象署 CODiS；今天用公開雨量檔，查一整天時每小時要下載約 2.5 MB。
+- **要說是哪一站、多遠**：說「最近的範例站（2 公里）那一小時量到 3 mm」，不要說「工地下了 3 mm」。幾公里內就可能差一倍，山區和雷陣雨差更多。
+- **「沒有量到雨」不等於完全沒下**：毛毛雨可能量不到。
+- **缺資料不是 0**：有缺的時數就要告訴使用者，那一天的合計只會偏低。
+- **上午、下午**：以 12:00 分界。大雨的標準是 24 小時 80 mm 或 1 小時 40 mm 以上。
+- **工期、停工佐證**：算不算雨天看契約，不要替使用者認定。正式文件請使用者到 [CODiS](https://codis.cwa.gov.tw/StationData) 下載同一站的 CSV 當附件，並註明出處。
+- 使用者要表格時，用 `--json` 的結果整理成 Excel，不要自己補數字。
+
+`--past --json` 的格式（第 1 版，規則跟上面一樣：只增加，不改名）：
+
+```json
+[
+ {
+  "format": 1, "name": "A工地", "lat": 24.75, "lon": 121.75,
+  "from": "2027-01-05", "to": "2027-01-05", "asked": null, "rained": "yes",
+  "stations": [
+   {
+    "id": "C0X000", "name": "範例站", "km": 2.1,
+    "days": [
+     {"date": "2027-01-05", "am": 0.0, "pm": 4.5, "total": 4.5, "max_1h": 3.0,
+      "max_1h_time": {"from": "2027-01-05T14:00+08:00", "to": "2027-01-05T15:00+08:00"}, "missing_hours": 0, "trace_hours": 1}
+    ],
+    "hours": [
+     {"from": "2027-01-05T14:00+08:00", "to": "2027-01-05T15:00+08:00", "mm": 3.0, "trace": false},
+     {"from": "2027-01-05T15:00+08:00", "to": "2027-01-05T16:00+08:00", "mm": 1.5, "trace": false}
+    ]
+   }
+  ],
+  "source": "codis"
+ }
+]
+```
+
+| 欄位 | 意思 |
+|---|---|
+| `rained` | `yes` 量到 0.5 mm 以上；`maybe` 最近的站沒量到，附近的站有；`trace` 只有一點點，不到 0.5 mm；`no` 沒有量到；`unknown` 資料不足，**不能當成沒下雨** |
+| `asked` | 有 `@時:分` 才有值 |
+| `stations` | 由近到遠；15 公里內沒有資料時是空的 |
+| `days` | 每天的上午、下午、全天、最大一小時雨量（mm），`null` 是沒有資料。`missing_hours` 是缺幾小時，`trace_hours` 是幾小時只有雨跡。問某個時刻時是空的 |
+| `hours` | 每小時的雨量，`null` 是沒有資料。查一段日期時是空的；問某個時刻時只有那一小時 |
+| `source` | `codis` 是氣象署 CODiS，`open_data` 是氣象署公開雨量檔 |
 
 ## 什麼時候再查一次
 

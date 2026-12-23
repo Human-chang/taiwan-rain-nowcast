@@ -8,6 +8,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -18,6 +19,8 @@ from . import cwa, grid
 
 HOST = "cwaopendata.s3.ap-northeast-1.amazonaws.com"
 BUCKET = f"https://{HOST}/"
+CODIS_HOST = "codis.cwa.gov.tw"
+CODIS = f"https://{CODIS_HOST}/api/"
 WIDTH = 11
 
 
@@ -41,29 +44,43 @@ class Public(cwa.Client):
         self.received = 0
 
     def fetch(self, path, first=None, last=None):
-        """抓一個檔案，或其中 first～last 的位元組。只會回傳完整的內容，斷在一半的會重抓。"""
-        head = {"User-Agent": "Mozilla/5.0"}
-        if first is not None:
-            head["Range"] = f"bytes={first}-{last}"
+        """抓一個公開檔案，或其中 first～last 的位元組。"""
+        if first is None:
+            return self.load(BUCKET + path, "氣象署的公開資料", HOST, lambda d: whole(d, path, None, None))
+        return self.load(BUCKET + path, "氣象署的公開資料", HOST, lambda d: whole(d, path, first, last), head={"Range": f"bytes={first}-{last}"},
+                         cut=slice(first, last + 1))
+
+    def codis(self, path, **form):
+        """氣象署 CODiS 網站查詢用的介面 (https://codis.cwa.gov.tw)，不是正式公開的 API，格式可能會改。"""
+        def ok(data):
+            try:
+                return "data" in json.loads(data)
+            except (ValueError, TypeError):
+                return False
+        return json.loads(self.load(CODIS + path, "氣象署 CODiS ", CODIS_HOST, ok, body=urllib.parse.urlencode(form).encode() if form else None))
+
+    def load(self, url, source, host, ok, body=None, head=None, cut=None):
+        """只會回傳完整的內容 (ok 說了算)，斷在一半的會重抓。cut：要的是一段，但伺服器給了整個檔案時怎麼切。"""
+        head = {"User-Agent": "Mozilla/5.0", **(head or {})}
         began, reached = time.monotonic(), False
         for wait in (1, 2, None):
             try:
-                with urllib.request.urlopen(urllib.request.Request(BUCKET + path, headers=head), timeout=45, context=self._ctx) as r:
+                with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=head), timeout=45, context=self._ctx) as r:
                     reached = True
                     try:
                         data = r.read()
                     except http.client.IncompleteRead as e:      # 有些代理伺服器不送結束記號，內容其實是完整的
                         data = e.partial
-                    if first is not None and r.status == 200:    # 不理會 Range，整個檔案都給了
-                        data = data[first: last + 1]
-                if whole(data, path, first, last):
+                    if cut and r.status == 200:                  # 不理會 Range，整個檔案都給了
+                        data = data[cut]
+                if ok(data):
                     self.received += len(data)
                     return data
                 why = "下載的內容不完整"
             except urllib.error.HTTPError as e:
                 reached, why = True, f"HTTP {e.code}"
                 if e.code == 403:
-                    why += f"，可能是這個環境不准連到 {HOST}"
+                    why += f"，可能是這個環境不准連到 {host}"
                 if e.code < 500 and e.code != 429:
                     break
             except (urllib.error.URLError, http.client.HTTPException, OSError):
@@ -71,7 +88,7 @@ class Public(cwa.Client):
             if wait is None or time.monotonic() - began > 20:
                 break
             time.sleep(wait)
-        error = cwa.CwaError(f"氣象署公開資料讀不到（{why}）。" if why else f"連不上氣象署的公開資料（{HOST}），請檢查網路或允許連到這個網址。")
+        error = cwa.CwaError(f"{source}讀不到（{why}）。" if why else f"連不上{source.strip()}（{host}），請檢查網路或允許連到這個網址。")
         error.reached = reached
         raise error
 
@@ -139,17 +156,21 @@ class Public(cwa.Client):
         return out
 
     def rain_at(self, t):
-        """過去某個時刻的雨量站：{站名: (lon, lat, 過去 10 分鐘 mm, 過去 1 小時 mm)}。檔名用世界時間。"""
+        """過去某個時刻的雨量站：{站號: (lon, lat, 過去 10 分鐘 mm, 過去 1 小時 mm)}。"""
+        return {k: v[1:] for k, v in self.rain_rows(t).items()}
+
+    def rain_rows(self, t):
+        """同上，但多了站名：{站號: (站名, lon, lat, 過去 10 分鐘 mm, 過去 1 小時 mm)}。檔名用世界時間。"""
         text = self.fetch(f"history/Observation/{t - timedelta(hours=8):%Y%m%d%H%M}.QPESUMS_GAUGE.10M.xml")
         out = {}
         for s in text.split(b"<Station>")[1:]:
             if t.strftime("%Y-%m-%dT%H:%M").encode() not in s:
                 continue
-            name = re.search(rb"<StationId>([^<]+)", s)
+            name, sid = (re.search(rb"<" + k + rb">([^<]+)", s) for k in (b"StationName", b"StationId"))
             at = re.search(rb"WGS84</CoordinateName>.*?<StationLatitude>([^<]+)<.*?<StationLongitude>([^<]+)<", s, re.S)
             mm = [re.search(rb"<" + k + rb">\s*<Precipitation>([^<]+)<", s) for k in (b"Past10Min", b"Past1hr")]
-            if name and at and all(mm):
+            if sid and at and all(mm):
                 a, b = (cwa._rain_mm(v[1].decode()) for v in mm)
                 if a is not None and b is not None:
-                    out[name[1].decode()] = (float(at[2]), float(at[1]), a, b)
+                    out[sid[1].decode()] = (name[1].decode() if name else sid[1].decode(), float(at[2]), float(at[1]), a, b)
         return out

@@ -82,11 +82,25 @@
 python assistant/rain.py 24.75,121.75,A工地              # 一個地點
 python assistant/rain.py 24.75,121.75,A工地@14:30        # 另外問 14:30 前後半小時
 python assistant/rain.py --json 24.75,121.75             # 給程式讀的固定格式
+python assistant/rain.py --past 2026-12-17 24.75,121.75  # 過去某一天的雨量
 python assistant/rain.py --check                         # 拿以前的預測跟雨量站對答案
 python assistant/rain.py --log 檔案 24.75,121.75         # 紀錄存到別的地方，--check 也要加
 ```
 
 `--json` 的欄位是固定的，可以拿去接其他助理或程式，[說明在這裡](assistant/SKILL.md#json-格式--json第-1-版)。
+
+### 查過去有沒有下雨
+
+```bash
+python assistant/rain.py --past 2026-12-17 24.75,121.75,A工地@14:30        # 那天 14:30 有沒有下雨
+python assistant/rain.py --past 2026-12-01~2026-12-17 24.75,121.75,A工地   # 一段日期，每天一列
+```
+
+列出 15 公里內最近三個雨量站實際量到的上午、下午、全天和最大一小時雨量，可以用來整理工地雨量。原則上附近的站哪一年設，就能查到哪一年。
+
+- 昨天以前的資料來自氣象署 [CODiS](https://codis.cwa.gov.tw/StationData) 網站查詢用的介面，不是正式公開的 API，格式改變時可能會查不到。
+- 雨量站不等於工地，幾公里內就可能差一倍。缺的時數會標出來，不會當成 0。
+- 正式文件請到 CODiS 下載該站的 CSV 當附件，並註明出處。
 
 缺 numpy 時程式會印出安裝指令，只裝在專案資料夾裡；系統不准安裝套件（`externally-managed-environment`）的雲端環境也能用。
 
@@ -110,6 +124,7 @@ Android 工具的位置用環境變數 `RAIN_ANDROID_TOOLS` 指定，資料夾�
 
 ## 資料來源
 
+- 過去的雨量：中央氣象署 [CODiS 氣候觀測資料查詢服務](https://codis.cwa.gov.tw/StationData)。
 - 雷達回波、雨量站、雨量估計：交通部中央氣象署，依[政府資料開放授權條款](https://data.gov.tw/license)使用。本專案與中央氣象署無關，推估結果也未經其審核。
 - 底圖：© [OpenStreetMap](https://www.openstreetmap.org/copyright) 貢獻者；內政部國土測繪中心。
 - 地圖元件：[Leaflet](https://leafletjs.com/)（BSD-2-Clause，授權全文在 `web/vendor/LEAFLET-LICENSE.txt`）。

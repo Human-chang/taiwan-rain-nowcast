@@ -64,6 +64,7 @@ android\sign.jks 和 sign.txt 是簽章，要留著也不要給別人；弄丟�
 【給 AI 助理用】
 執行 python -X utf8 assistant\pack.py 會做出「下雨預測-助理用.zip」，交給會執行 Python 的助理，解壓縮後照 SKILL.md 做。不用授權碼，也不用開著這個程式。
 自己試：python assistant\rain.py 24.75,121.75,A工地@14:30
+查過去的雨量：python assistant\rain.py --past 2026-12-17 24.75,121.75,A工地（加 @14:30 就查那個時刻，日期寫成 2026-12-01~2026-12-17 就查一段）
 查過的地點和結果記在 assistant\rain_log.jsonl，加 --no-log 就不記，加 --log 檔案 可以存到別的地方。過一陣子執行 --check，可以跟雨量站對答案。
 助理要能連到 cwaopendata.s3.ap-northeast-1.amazonaws.com，不能連的話就用不了。
 改了 core\ 的計算後要重新打包。

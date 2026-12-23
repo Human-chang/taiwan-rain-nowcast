@@ -7,7 +7,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 OUT = os.path.join(ROOT, "下雨預測-助理用.zip")
 FILES = {"SKILL.md": "assistant/SKILL.md", "rain.py": "assistant/rain.py",
-         **{f"core/{n}.py": f"core/{n}.py" for n in ("__init__", "cwa", "grid", "ground", "nowcast", "point", "public")}}
+         **{f"core/{n}.py": f"core/{n}.py" for n in ("__init__", "cwa", "grid", "ground", "nowcast", "past", "point", "public")}}
 with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as z:
     for name, path in FILES.items():
         with open(os.path.join(ROOT, path), "rb") as f:
