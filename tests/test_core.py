@@ -1,5 +1,6 @@
 """python -X utf8 -m unittest discover tests      只用程式產生的假資料，不連網。"""
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -177,6 +178,7 @@ class Outlook(unittest.TestCase):
         self.assertAlmostEqual(self.minutes(f["say"]["stop"]), 55, delta=10)
         self.assertEqual(self.minutes(f["say"]["start"]) % 5, 0)
         self.assertEqual(f["say"]["now"], "沒有雨")
+        self.same(f, "soon", "no")
 
     def test_rain_after_one_hour_uses_half_hours(self):
         f = self.run_case(60, 90)                                          # 100 分鐘後到，150 分鐘後走
@@ -185,13 +187,35 @@ class Outlook(unittest.TestCase):
         self.assertAlmostEqual(self.minutes(f["say"]["start"]), 100, delta=35)
         self.assertTrue(all(s["time"].minute % 30 == 0 and s["end"] - s["time"] == timedelta(minutes=30) for s in f["slots"]))
         self.assertEqual(len(f["slots"]), 4)
+        self.same(f, "later", "no")
+        self.assertEqual(f["times"]["start"][1] - f["times"]["start"][0], timedelta(minutes=30))
 
     def test_raining_now(self):
         f = self.run_case(-30, 24, wet=True)                               # 雨帶蓋在頭上，40 分鐘後走
         self.assertEqual(f["say"]["now"], "有雨")
         self.assertAlmostEqual(self.minutes(f["say"]["stop"]), 40, delta=10)
+        self.same(f, "raining", "yes")
         f = self.run_case(-30, 200, wet=True)
         self.assertIn("不會停", f["say"]["stop"])
+        self.same(f, "raining", "yes")
+
+    def test_dry(self):
+        f = self.run_case(500, 600)
+        self.same(f, "unlikely", "no")
+        self.assertIsNone(f["times"]["start"] or f["times"]["stop"])
+
+    def same(self, f, status, raining):
+        """給程式讀的時間，要跟給人看的文字說的一樣。"""
+        t, say = f["times"], f["say"]
+        self.assertEqual((t["status"], t["raining"]), (status, raining))
+        clocks = lambda v: [f"{x:%H:%M}" for x in (v[:1] if v[0] == v[1] else v)]
+        found = lambda s: re.findall(r"\d\d:\d\d", s or "")
+        if t["start"] and say["start"] != "隨時":
+            self.assertEqual(found(say["start"]), clocks(t["start"]))
+        if t["stop"]:
+            self.assertEqual(found(say["stop"]), clocks(t["stop"]))
+        elif say["stop"]:
+            self.assertEqual(found(say["stop"]), [f"{t['sees_until']:%H:%M}"])
 
     def test_ask_a_time(self):
         at = lambda m: T0 + timedelta(minutes=m)
@@ -210,6 +234,70 @@ class Outlook(unittest.TestCase):
         for name in ("START", "START_RADAR", "SLOT", "SLOT_RADAR"):
             found = re.search(rf" {name} = \{{([^}}]+)\}}", java)[1]
             self.assertEqual(tuple(float(v) for v in found.split(",")), getattr(point, name))
+
+
+class AssistantJson(unittest.TestCase):
+    """--json 的欄位是對外的約定。這裡失敗時，不要改測試了事：先看 SKILL.md 的規則。"""
+    KEYS = {"format": int, "name": str, "lat": float, "lon": float, "asked_at": str, "radar_time": str, "status": str, "raining": str,
+            "chance_1h": float, "start_time": dict, "stop_time": dict, "sees_until": str, "title": str, "detail": str, "now": str,
+            "start": str, "stop": str, "later": list, "gauge": dict, "gauge_time": str, "target": dict}
+    NEVER_NULL = {"format", "name", "lat", "lon", "asked_at", "radar_time", "status", "title", "detail", "later"}
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("rain", os.path.join(ROOT, "assistant", "rain.py"))
+        cls.rain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.rain)
+
+        class Fake:
+            def list_times(self):
+                return [T0 - cwa.STEP * k for k in range(5, -1, -1)]
+
+            def band(self, t, y0, y1):
+                k = (t - T0) / cwa.STEP
+                img = scene(6 * k, 0)
+                img[:, :330] = -999                                        # 西邊看不到
+                return img
+
+            def gauges(self):
+                lon, lat = (a.ravel() for a in np.meshgrid(np.linspace(120.2, 121.8, 10), np.linspace(22.5, 25, 10)))
+                return T0, [{"name": "站", "lon": x, "lat": y, "m10": 0.0, "h1": 0.0} for x, y in zip(lon, lat)]
+        west = float(grid.to_lonlat(250, 440)[0])
+        cls.places = [cls.rain.place(s, T0) for s in ("24.0,121.0,甲@10:00", f"24.0,{west:.4f},乙", "24.0,121.0")]
+        cls.out = json.loads(json.dumps(cls.rain.look(cls.places, T0, Fake()), ensure_ascii=False))
+
+    def check(self, d, target):
+        self.assertEqual(list(d), [k for k in self.KEYS if k != "target" or target])
+        for k, v in d.items():
+            if v is None:
+                self.assertNotIn(k, self.NEVER_NULL)
+            else:
+                self.assertIsInstance(v, self.KEYS[k], k)
+        self.assertEqual(d["format"], 1)
+        self.assertIn(d["status"], ("raining", "soon", "later", "unlikely", "unknown"))
+        self.assertIn(d["raining"], ("yes", "maybe", "no", None))
+        for v in [d["start_time"], d["stop_time"]] + d["later"]:
+            if v:
+                self.assertLessEqual(datetime.fromisoformat(v["from"]), datetime.fromisoformat(v["to"]))
+        self.assertTrue(all(list(v) == ["from", "to", "chance"] for v in d["later"]))
+        self.assertTrue(d["gauge"] is None or list(d["gauge"]) == ["name", "km", "m10", "h1"])
+
+    def test_fields(self):
+        self.assertEqual([d["name"] for d in self.out[:2]], ["甲", "乙"])
+        for d, target in zip(self.out, (True, False, False)):
+            self.check(d, target)
+        self.assertEqual(self.out[0]["target"]["time"], "2026-12-23T10:00+08:00")
+        self.assertIsNotNone(self.out[0]["chance_1h"])
+
+    def test_unseen_is_unknown(self):
+        d = self.out[1]
+        self.assertEqual(d["status"], "unknown")
+        self.assertTrue(all(d[k] is None for k in ("raining", "chance_1h", "start_time", "stop_time", "sees_until")))
+
+    def test_example_in_manual(self):
+        with open(os.path.join(ROOT, "assistant", "SKILL.md"), encoding="utf-8") as f:
+            example = json.loads(re.search(r"```json\n(.+?)```", f.read(), re.S)[1])
+        self.check(example[0], True)
 
 
 class BadNetwork(unittest.TestCase):

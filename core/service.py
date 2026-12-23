@@ -111,6 +111,7 @@ class Service:
         if f["gauge"]:
             f["gauge"]["time"] = iso(f["gauge"]["time"])
         del f["rows"], f["asked"]
+        f.pop("times", None)
         f["official"] = {name: self._rain_at(rain.get(dataid), lon, lat)
                          for name, dataid in (("past", cwa.QPE), ("next", cwa.QPF))}
         return f

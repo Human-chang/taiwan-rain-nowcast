@@ -31,6 +31,7 @@ from core.public import Public
 LOG = os.path.join(HERE, "rain_log.jsonl")
 ROWS = 160                                    # 南北各抓幾列 (約 220 公里)，夠推三小時
 FRAMES = 6
+FORMAT = 1                                    # --json 的格式版本，欄位說明在 SKILL.md。只能加欄位；改名、刪除或改意思就要加 1
 
 
 def place(text, now):
@@ -78,12 +79,15 @@ def look(places, now, client):
         land = ground.Ground([r["lon"] for r in rows], [r["lat"] for r in rows], [r["h1"] for r in rows], hour,
                              [{k: r[k] for k in ("name", "m10", "h1")} for r in rows], gt)
     iso = lambda t: t.isoformat(timespec="minutes")
+    span = lambda v: v and {"from": iso(v[0]), "to": iso(v[1])}
     out = []
     for p in places:
         f = point.forecast(echo, motion, times[-1], now, p["lon"], p["lat"], land, [p["at"]] if p["at"] else [])
-        d = {"name": p["name"], "lat": p["lat"], "lon": p["lon"], "asked_at": iso(now), "radar_time": iso(times[-1]),
-             "title": f["title"], "detail": f["detail"], "chance_1h": None if f["p60"] is None else round(f["p60"], 3),
-             "now": None, "start": None, "stop": None, **{k: v for k, v in (f["say"] or {}).items()},
+        w = f.get("times") or {"status": "unknown", "raining": None, "start": None, "stop": None, "sees_until": None}
+        d = {"format": FORMAT, "name": p["name"], "lat": p["lat"], "lon": p["lon"], "asked_at": iso(now), "radar_time": iso(times[-1]),
+             "status": w["status"], "raining": w["raining"], "chance_1h": None if f["p60"] is None else round(f["p60"], 3),
+             "start_time": span(w["start"]), "stop_time": span(w["stop"]), "sees_until": w["sees_until"] and iso(w["sees_until"]),
+             "title": f["title"], "detail": f["detail"], **(f["say"] or {"now": None, "start": None, "stop": None}),
              "later": [{"from": iso(s["time"]), "to": iso(s["end"]), "chance": round(s["p"], 3)} for s in f["slots"]],
              "gauge": f["gauge"] and {k: f["gauge"][k] for k in ("name", "km", "m10", "h1")}, "gauge_time": gt and iso(gt)}
         if p["at"]:

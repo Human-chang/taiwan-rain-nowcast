@@ -224,12 +224,17 @@ def outlook(rows, i0, x, y, land, p60, raining, close, ask=()):
             k -= 1
         return k
 
-    def when(k):
+    def span(k):
+        """第 k 列說成什麼時候：一小時內是一個時刻 (頭尾相同)，之後是半小時。"""
         t = rows[k]["time"]
         if k <= i0 + 60 // STEP:
-            return f"約 {_clock(t)}"
+            return t, t
         t -= timedelta(minutes=t.minute % 30)
-        return f"約 {_clock(t)}～{_clock(t + timedelta(minutes=30))}"
+        return t, t + timedelta(minutes=30)
+
+    def when(k):
+        a, b = span(k)
+        return f"約 {_clock(a)}" if a == b else f"約 {_clock(a)}～{_clock(b)}"
 
     until = f"{_clock(rows[last]['time'])} 前可能都不會停"
     above = rows[i0]["p"] >= 0.5
@@ -243,33 +248,44 @@ def outlook(rows, i0, x, y, land, p60, raining, close, ask=()):
     best = max(window, key=lambda r: r["p"])
     strength = f"雨雲強度約每小時 {best['rate']:.1f} mm（{rate_name(best['rate'])}）"
 
-    def done(level, title, detail, start, end):
+    def done(level, title, detail, start, end, status="unlikely", begins=None, ends=None, sees=rows[last]["time"]):
+        """say 給人看，times 給程式讀，兩邊說的是同一件事。"""
         return {"level": level, "title": title, "detail": detail, "slots": slots, "asked": asked,
-                "say": {"now": here, "start": start, "stop": end}}
+                "say": {"now": here, "start": start, "stop": end},
+                "times": {"status": status, "raining": "yes" if raining and above else "maybe" if raining or above else "no",
+                          "start": begins, "stop": ends, "sees_until": sees}}
 
     if raining and p60 >= 0.2:
         k = stop(i0)
         text = until if k is None else "隨時可能停" if k == i0 else f"{when(k)} 停"
-        return done("wet", f"現在{'' if above else '可能'}有雨，{text}", strength, "已經在下", text)
+        return done("wet", f"現在{'' if above else '可能'}有雨，{text}", strength, "已經在下", text,
+                    "raining", None, None if k is None else span(k))
     if raining:
-        return done("low", "附近剛下過雨，接下來機會不大", "上游方向的雨不多", "一小時內機會不大", None)
+        return done("low", "附近剛下過雨，接下來機會不大", "上游方向的雨不多", "一小時內機會不大", None,
+                    sees=rows[min(i0 + 60 // STEP, last)]["time"])
     if begin is not None:
         k = stop(begin)
-        text = until if k is None else f"{when(max(k, min(begin + 2, last)))} 停"
+        k = None if k is None else max(k, min(begin + 2, last))
+        text = until if k is None else f"{when(k)} 停"
         soon = begin <= i0 + 1
         title = (("隨時會開始下雨" if soon else f"{when(begin)} 開始下雨") if p60 >= 0.5
                  else ("隨時可能下雨" if soon else f"可能下雨，{when(begin)} 開始"))
-        return done("wet" if p60 >= 0.5 else "maybe", title, f"{text}。{strength}", "隨時" if soon else when(begin), text)
+        return done("wet" if p60 >= 0.5 else "maybe", title, f"{text}。{strength}", "隨時" if soon else when(begin), text,
+                    "soon", span(begin), None if k is None else span(k))
 
     first = next((n for n, v in enumerate(slots) if v["p"] >= LIKELY), None)
     if first is not None:
         n = first
         while n + 1 < len(slots) and slots[n + 1]["p"] >= LIKELY:
             n += 1
-        a, b, top = _clock(slots[first]["time"]), _clock(slots[n]["end"]), max(v["p"] for v in slots[first: n + 1])
+        ends = slots[n]["end"]
+        a, b, top = _clock(slots[first]["time"]), _clock(ends), max(v["p"] for v in slots[first: n + 1])
+        more = n + 1 < len(slots)                   # 後面還看得到，才知道會停
         return done("low", "一小時內機會不大，之後可能下雨", f"{a}～{b} 之間可能有雨，半小時機率最高 {top:.0%}",
                     f"約 {a}～{_clock(slots[first]['end'])}",
-                    f"約 {b} 前後停" if n + 1 < len(slots) else f"{b} 前可能都不會停")
+                    f"約 {b} 前後停" if more else f"{b} 前可能都不會停",
+                    "later", (slots[first]["time"], slots[first]["end"]), (ends, ends) if more else None,
+                    rows[last]["time"] if more else ends)
     none = f"{_clock(rows[last]['time'])} 前機會不大"
     if best["p"] >= 0.5:
         return done("low", "有雨雲經過，但多半不會下到地面" if p60 < 0.1 else "有雨雲經過，下雨機會不大",

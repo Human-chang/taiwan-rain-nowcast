@@ -81,9 +81,11 @@
 ```bash
 python assistant/rain.py 24.75,121.75,A工地              # 一個地點
 python assistant/rain.py 24.75,121.75,A工地@14:30        # 另外問 14:30 前後半小時
-python assistant/rain.py --json 24.75,121.75             # 給程式讀的格式
+python assistant/rain.py --json 24.75,121.75             # 給程式讀的固定格式
 python assistant/rain.py --check                         # 拿以前的預測跟雨量站對答案
 ```
+
+`--json` 的欄位是固定的，可以拿去接其他助理或程式，[說明在這裡](assistant/SKILL.md#json-格式--json第-1-版)。
 
 缺 numpy 時程式會印出安裝指令，只裝在專案資料夾裡；系統不准安裝套件（`externally-managed-environment`）的雲端環境也能用。
 
