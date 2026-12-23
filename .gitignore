@@ -1,0 +1,27 @@
+# 授權碼與簽章，絕對不能提交
+授權碼*.txt
+android/sign.jks
+android/sign.txt
+*.jks
+*.keystore
+
+# 個人設定、紀錄 (有使用者的位置)
+WingLightRain.json
+*.json.bad
+*.jsonl
+*.log
+*.log.old
+*.tmp
+.claude/
+
+# 產生的檔案
+__pycache__/
+.venv/
+build/
+dist/
+*.apk
+*.zip
+
+# 氣象署的雷達圖與文件，不是這個專案的
+CV1_TW_*.png
+*.pdf

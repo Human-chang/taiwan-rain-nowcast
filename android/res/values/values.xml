@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">下雨預測</string>
+    <color name="icon">#0F7C94</color>
+    <color name="chrome">#EEECE8</color>
+    <style name="Rain" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">@color/chrome</item>
+        <item name="android:statusBarColor">@color/chrome</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

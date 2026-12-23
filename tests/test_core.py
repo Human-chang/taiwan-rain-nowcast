@@ -1,0 +1,268 @@
+"""python -X utf8 -m unittest discover tests      只用程式產生的假資料，不連網。"""
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import main
+from core import cwa, grid, ground, nowcast, point, render
+
+main.LOG = os.path.join(tempfile.mkdtemp(), "test.log")      # 不寫進正式的記錄檔
+T0 = datetime(2026, 12, 23, 9, 0, tzinfo=cwa.TZ)
+
+
+def scene(shift_x, shift_y, seed=3):
+    """幾團雨，整體平移 (shift_x, shift_y) 格。"""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:grid.NY, 0:grid.NX].astype(np.float32)
+    a = np.zeros((grid.NY, grid.NX), np.float32)
+    for cx, cy, r, top in zip(rng.uniform(300, 640, 40), rng.uniform(250, 640, 40),
+                              rng.uniform(5, 16, 40), rng.uniform(25, 45, 40)):
+        a = np.maximum(a, top * np.exp(-((x - cx - shift_x) ** 2 + (y - cy - shift_y) ** 2) / (2 * r * r)))
+    return np.where(a >= 5, a, grid.NOECHO)
+
+
+class Motion(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.frames = [scene(4.0 * k, -2.0 * k) for k in range(5)]        # 往東 4 格、往南 2 格／10 分鐘
+        cls.motion = nowcast.estimate_motion(cls.frames)
+
+    def test_correlation_never_exceeds_one(self):
+        """單精度 FFT 曾經在回波稀疏的地方算出大於 1 的相關係數。"""
+        rng = np.random.default_rng(5)
+        imgs = [np.zeros((grid.NY, grid.NX), np.float32) for _ in range(3)]
+        for k, im in enumerate(imgs):
+            im[300:330, 300 + 3 * k:340 + 3 * k] = 45
+            im[380:384, 420:440] = rng.uniform(10, 12, (4, 20))
+        ys, xs = np.meshgrid(np.arange(232, 472, 24), np.arange(232, 520, 24), indexing="ij")
+        top = nowcast._correlate(imgs, ys.ravel(), xs.ravel()).max()
+        self.assertLessEqual(float(top), 1.0 + 1e-6)
+
+    def test_velocity(self):
+        good = self.motion.quality > 0.6
+        self.assertGreater(good.sum(), 50)
+        self.assertAlmostEqual(float(np.median(self.motion.u[good])), 4.0, delta=0.3)
+        self.assertAlmostEqual(float(np.median(self.motion.v[good])), -2.0, delta=0.3)
+
+    def test_advect_matches_truth(self):
+        out = nowcast.advect(nowcast.clean(self.frames[-1]), self.motion, [30, 60])
+        for img, k in zip(out, (7, 10)):
+            a, b = img >= 20, scene(4.0 * k, -2.0 * k) >= 20
+            self.assertGreater((a & b).sum() / (a | b).sum(), 0.75)
+
+    def test_point_arrival_time(self):
+        """小雨團的中心 40 分鐘後會到這個位置：機率的重心應該落在 40 分鐘前後。"""
+        img = np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)
+        yy, xx = np.mgrid[0:grid.NY, 0:grid.NX]
+        img[(xx - 400) ** 2 + (yy - 450) ** 2 <= 7 ** 2] = 35
+        cleaned = nowcast.clean(img)
+        lon, lat = grid.to_lonlat(400 + 4 * 4, 450 - 2 * 4)              # 每 10 分鐘東 4 格、南 2 格
+        f = point.forecast(point.Echo(cleaned, img), self.motion, T0, T0, lon, lat)
+        p = np.array([r["p"] for r in f["window"]])
+        minutes = np.array([(r["time"] - T0).total_seconds() / 60 for r in f["window"]])
+        self.assertAlmostEqual(float((p * minutes).sum() / p.sum()), 40, delta=5)
+        self.assertLess(p[0], 0.05)                                      # 現在還沒下
+        self.assertEqual(f["heading"], "東南")
+
+    def test_no_echo(self):
+        empty = [np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)] * 5
+        m = nowcast.estimate_motion(empty)
+        f = point.forecast(point.Echo(nowcast.clean(empty[0]), empty[0]), m, T0, T0, 121.0, 24.0)
+        self.assertEqual(f["level"], "dry")
+        self.assertFalse(f["motion_ok"])
+        self.assertIsNone(f["nearest_km"])
+
+
+class PointCases(unittest.TestCase):
+    def setUp(self):
+        z = np.zeros((36, 38), np.float32)
+        self.still = nowcast.Motion(np.arange(16, grid.NY, 24), np.arange(16, grid.NX, 24), z, z, z + 1)
+
+    def test_unseen_is_not_dry(self):
+        img = np.full((grid.NY, grid.NX), grid.NODATA, np.float32)
+        f = point.forecast(point.Echo(nowcast.clean(img), img), self.still, T0, T0, 121.0, 24.0)
+        self.assertEqual(f["level"], "unknown")
+        self.assertIsNone(f["p60"])
+
+    def test_stale_data(self):
+        img = np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)
+        f = point.forecast(point.Echo(nowcast.clean(img), img), self.still, T0, T0 + timedelta(hours=3), 121.0, 24.0)
+        self.assertEqual(f["level"], "unknown")
+
+    def test_directions(self):
+        self.assertEqual([point.direction(*d) for d in ((0, 1), (1, 1), (1, 0), (0, -1), (-1, 0))],
+                         ["北", "東北", "東", "南", "西"])
+
+
+class GroundCorrection(unittest.TestCase):
+    """同樣的雷達圖，雨量站有沒有量到雨，結論要不一樣。"""
+    def run_case(self, wet):
+        z = np.zeros((36, 38), np.float32)
+        still = nowcast.Motion(np.arange(16, grid.NY, 24), np.arange(16, grid.NX, 24), z, z, z + 1)
+        img = np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)
+        x, y = (int(v) for v in grid.to_cell(121.0, 24.0))
+        img[y - 40:y + 40, x - 40:x + 40] = 30                     # 上空一大片雨雲
+        cleaned = nowcast.clean(img)
+        lon, lat = (a.ravel() for a in np.meshgrid(np.linspace(120.7, 121.3, 9), np.linspace(23.7, 24.3, 9)))
+        mm = 2.5 if wet else 0.0
+        land = ground.Ground(lon, lat, np.full(lon.size, mm), [cleaned] * 6,
+                             [{"name": "測站", "m10": mm / 5, "h1": mm}] * lon.size, T0)
+        return point.forecast(point.Echo(cleaned, img), still, T0, T0, 121.0, 24.0, land)
+
+    def test_rain_reaches_ground(self):
+        f = self.run_case(True)
+        self.assertGreater(f["p60"], 0.8)
+        self.assertTrue(f["title"].startswith("現在有雨"))
+        self.assertEqual(f["gauge"]["cloudy"], f["gauge"]["wet"])
+
+    def test_rain_stays_aloft(self):
+        f = self.run_case(False)
+        self.assertLess(f["p60"], 0.2)
+        self.assertGreater(min(r["p"] for r in f["window"]), 0.9)   # 上空確實有雨雲
+        self.assertIn("雨雲經過", f["title"])
+
+    def test_no_gauge_nearby_uses_radar(self):
+        far = ground.Ground([120.2], [22.6], [0.0], [np.zeros((grid.NY, grid.NX), np.float32)] * 3, [{}], T0)
+        x, y = grid.to_cell(122.5, 25.0)
+        self.assertAlmostEqual(float(far.probability(2.0, x, y)[0]), ground.radar_only_probability(2.0), places=6)
+
+    def test_hourly_rain_across_midnight(self):
+        a, b, c = {"s": (121, 24, 7.0)}, {"s": (121, 24, 9.0)}, {"s": (121, 24, 1.5)}
+        end = datetime(2026, 12, 24, 1, 0, tzinfo=cwa.TZ)
+        _, _, before, after = cwa.hourly_rain(a, b, c, end)
+        self.assertEqual((before[0], after[0]), (2.0, 1.5))
+
+
+class Outlook(unittest.TestCase):
+    """往東每 10 分鐘 6 格 (約時速 46 公里) 的雨帶，抵達和離開的時間要對。"""
+    def run_case(self, near, far, wet=False, ask=(), hide=None):
+        shape = (36, 38)
+        z = np.zeros(shape, np.float32)
+        motion = nowcast.Motion(np.arange(16, grid.NY, 24), np.arange(16, grid.NX, 24), z + 6, z, z + 1)
+        img = np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)
+        x, y = (int(round(float(v))) for v in grid.to_cell(121.0, 24.0))
+        img[y - 60:y + 60, x - far:x - near] = 38
+        if hide:
+            img[:, :x - hide] = -999
+        cleaned = nowcast.clean(img)
+        lon, lat = (a.ravel() for a in np.meshgrid(np.linspace(119.0, 121.3, 24), np.linspace(23.5, 24.5, 11)))
+        gx, _ = grid.to_cell(lon, lat)
+        mm = np.where((gx > x - far) & (gx < x - near), 4.0, 0.0)          # 雨帶底下的雨量站都量到雨
+        if wet:
+            mm[:] = 4.0
+        land = ground.Ground(lon, lat, mm, [cleaned] * 6, [{"name": "站", "m10": m / 6, "h1": m} for m in mm], T0)
+        return point.forecast(point.Echo(cleaned, img), motion, T0, T0, 121.0, 24.0, land, ask)
+
+    @staticmethod
+    def minutes(text):
+        h, m = (int(v) for v in re.search(r"(\d\d):(\d\d)", text).groups())
+        return (h * 60 + m - T0.hour * 60 - T0.minute) % 1440
+
+    def test_start_and_stop_within_an_hour(self):
+        f = self.run_case(18, 33)                                          # 30 分鐘後到，55 分鐘後走
+        self.assertGreater(f["p60"], 0.5)
+        self.assertAlmostEqual(self.minutes(f["say"]["start"]), 30, delta=10)
+        self.assertAlmostEqual(self.minutes(f["say"]["stop"]), 55, delta=10)
+        self.assertEqual(self.minutes(f["say"]["start"]) % 5, 0)
+        self.assertEqual(f["say"]["now"], "沒有雨")
+
+    def test_rain_after_one_hour_uses_half_hours(self):
+        f = self.run_case(60, 90)                                          # 100 分鐘後到，150 分鐘後走
+        self.assertLess(f["p60"], 0.2)
+        self.assertRegex(f["say"]["start"], r"^約 \d\d:[03]0～\d\d:[03]0$")
+        self.assertAlmostEqual(self.minutes(f["say"]["start"]), 100, delta=35)
+        self.assertTrue(all(s["time"].minute % 30 == 0 and s["end"] - s["time"] == timedelta(minutes=30) for s in f["slots"]))
+        self.assertEqual(len(f["slots"]), 4)
+
+    def test_raining_now(self):
+        f = self.run_case(-30, 24, wet=True)                               # 雨帶蓋在頭上，40 分鐘後走
+        self.assertEqual(f["say"]["now"], "有雨")
+        self.assertAlmostEqual(self.minutes(f["say"]["stop"]), 40, delta=10)
+        f = self.run_case(-30, 200, wet=True)
+        self.assertIn("不會停", f["say"]["stop"])
+
+    def test_ask_a_time(self):
+        at = lambda m: T0 + timedelta(minutes=m)
+        a = self.run_case(18, 33, ask=[at(0), at(42), at(130), at(400)])["asked"]
+        self.assertGreater(a[1], max(a[0], a[2]))
+        self.assertIsNone(a[3])
+
+    def test_stops_where_radar_cannot_see(self):
+        f = self.run_case(500, 600, hide=60)                               # 上游 60 格以外看不到 → 約 100 分鐘
+        self.assertLess(self.minutes(f["say"]["start"]), 130)
+        self.assertLess(len(f["slots"]), 3)
+
+    def test_phone_uses_same_numbers(self):
+        with open(os.path.join(ROOT, "android", "core", "Outlook.java"), encoding="utf-8") as f:
+            java = f.read()
+        for name in ("START", "START_RADAR", "SLOT", "SLOT_RADAR"):
+            found = re.search(rf" {name} = \{{([^}}]+)\}}", java)[1]
+            self.assertEqual(tuple(float(v) for v in found.split(",")), getattr(point, name))
+
+
+class Data(unittest.TestCase):
+    def test_parse_xml_and_json(self):
+        want = [-99.0, 12.5, 3.0]
+        self.assertEqual(list(cwa.parse_values(b"<a><content>-9.90E+01,1.25E+01,3.0</content></a>")), want)
+        self.assertEqual(list(cwa.parse_values(b'{"contentDescription":"x","content": "-9.90E+01,1.25E+01,3.0"}')), want)
+
+    def test_key_never_in_errors(self):
+        c = cwa.Client("CWA-SECRET", tempfile.mkdtemp())
+        old, cwa.BASE = cwa.BASE, "https://127.0.0.1:9"
+        try:
+            with self.assertRaises(cwa.CwaError) as e:
+                c.list_times()
+        finally:
+            cwa.BASE = old
+        self.assertNotIn("SECRET", str(e.exception))
+        self.assertTrue(e.exception.__suppress_context__)
+
+    def test_datum_shift(self):
+        """TWD67 → WGS84 約往東 830 公尺、往南 205 公尺。"""
+        lon, lat = grid.to_lonlat(0, 0)
+        self.assertAlmostEqual((lon - 115.0) * 111320 * np.cos(np.radians(24)), 836, delta=20)
+        self.assertAlmostEqual((lat - 18.0) * 110950, -205, delta=10)
+
+    def test_png_position(self):
+        """某一格的回波，畫在地圖上要落在同一個經緯度。"""
+        from PIL import Image
+        img = np.full((grid.NY, grid.NX), grid.NOECHO, np.float32)
+        x, y = (int(round(float(v))) for v in grid.to_cell(121.0, 24.0))
+        img[y - 1:y + 2, x - 1:x + 2] = 50
+        a = np.array(Image.open(io.BytesIO(render.png(img))).convert("RGBA"))
+        rows, cols = np.nonzero(a[..., 3])
+        s, w, n, e = grid.bounds()
+        merc = lambda v: np.log(np.tan(np.pi / 4 + np.radians(v) / 2))
+        m = merc(n) - (rows.mean() + .5) / a.shape[0] * (merc(n) - merc(s))
+        self.assertAlmostEqual(np.degrees(2 * np.arctan(np.exp(m)) - np.pi / 2), 24.0, delta=0.013)
+        self.assertAlmostEqual(w + (cols.mean() + .5) / a.shape[1] * (e - w), 121.0, delta=0.013)
+
+
+class Settings(unittest.TestCase):
+    def test_round_trip_and_bad_input(self):
+        path = os.path.join(tempfile.mkdtemp(), "c.json")
+        c = main.Config(path)
+        c.update({"places": [{"id": "a", "name": "測試點", "lat": 24, "lon": 121}], "theme": "dark", "x": 1})
+        again = main.Config(path).data
+        self.assertEqual(again["places"][0]["name"], "測試點")
+        self.assertEqual(again["theme"], "dark")
+        self.assertNotIn("x", again)
+        with self.assertRaises(ValueError):
+            c.update({"last": {"lat": 999, "lon": 0}})
+        with open(path, "w") as f:
+            f.write("{壞掉")
+        self.assertEqual(main.Config(path).data["places"], [])
+        self.assertTrue(os.path.exists(path + ".bad"))
+
+
+if __name__ == "__main__":
+    unittest.main()

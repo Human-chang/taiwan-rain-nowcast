@@ -1,0 +1,182 @@
+"""臺灣某個地點現在有沒有雨、幾點開始、幾點停。不用授權碼。
+
+    python rain.py 24.75,121.75                       一個地點
+    python rain.py 24.75,121.75,A工地 25.04,121.51,B工地      多個地點
+    python rain.py 24.75,121.75,A工地@14:30           另外問 14:30 前後半小時的機率 (三小時內)
+    python rain.py --json 24.75,121.75                給程式讀的格式
+    python rain.py --check                            拿以前的預測跟雨量站對答案
+
+需要 Python 3.11 以上和 numpy。每次查詢會記在 rain_log.jsonl (只存在這台電腦)，不想記就加 --no-log。
+"""
+import argparse
+import json
+import os
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE if os.path.isdir(os.path.join(HERE, "core")) else os.path.dirname(HERE))
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("需要 numpy，請先執行：python -m pip install numpy")
+from core import cwa, grid, ground, nowcast, point
+from core.public import Public
+
+LOG = os.path.join(HERE, "rain_log.jsonl")
+ROWS = 160                                    # 南北各抓幾列 (約 220 公里)，夠推三小時
+FRAMES = 6
+
+
+def place(text, now):
+    body, _, at = text.partition("@")
+    part = body.split(",", 2)
+    try:
+        lat, lon = float(part[0]), float(part[1])
+        t = None
+        if at:
+            h, m = (int(v) for v in at.split(":"))
+            t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if t < now - timedelta(minutes=15):
+                t += timedelta(days=1)                        # 半夜查隔天凌晨
+    except (ValueError, IndexError):
+        sys.exit(f"看不懂「{text}」。格式是 緯度,經度,名稱@時:分，名稱和時間可以省略，例如 24.75,121.75,A工地@14:30")
+    if not grid.inside(lon, lat):
+        sys.exit(f"「{text}」不在雷達範圍內。只能查臺灣和鄰近海域，而且緯度要寫在前面。")
+    return {"lat": lat, "lon": lon, "name": part[2] if len(part) > 2 and part[2] else f"{lat:.4f},{lon:.4f}", "at": t}
+
+
+def look(places, now, client):
+    times = client.list_times()[-FRAMES:]
+    if not times:
+        raise cwa.CwaError("氣象署最近沒有雷達資料，暫時無法預測。")
+    ys = [int(round(float(grid.to_cell(p["lon"], p["lat"])[1]))) for p in places]
+    y0, y1 = max(min(ys) - ROWS, 0), min(max(ys) + ROWS + 1, grid.NY)
+    with ThreadPoolExecutor(7) as pool:
+        g = pool.submit(client.gauges)
+        got = dict(zip(times, pool.map(lambda t: client.band(t, y0, y1), times)))
+        try:
+            gt, rows = g.result()
+        except cwa.CwaError:
+            gt, rows = None, []
+    run = [times[-1]]
+    while len(run) < 5 and run[0] - cwa.STEP in got:
+        run.insert(0, run[0] - cwa.STEP)
+    if len(run) < 3:
+        raise cwa.CwaError("最近的雷達圖有缺漏，暫時無法預測，過 10 分鐘再試。")
+    clean = {t: nowcast.clean(f) for t, f in got.items()}
+    motion = nowcast.estimate_motion([got[t] for t in run])
+    echo = point.Echo(clean[times[-1]], got[times[-1]])
+    hour = [f for t, f in clean.items() if gt and gt - timedelta(hours=1) < t <= gt]
+    land = None
+    if len(rows) >= 50 and len(hour) >= 3:
+        land = ground.Ground([r["lon"] for r in rows], [r["lat"] for r in rows], [r["h1"] for r in rows], hour,
+                             [{k: r[k] for k in ("name", "m10", "h1")} for r in rows], gt)
+    iso = lambda t: t.isoformat(timespec="minutes")
+    out = []
+    for p in places:
+        f = point.forecast(echo, motion, times[-1], now, p["lon"], p["lat"], land, [p["at"]] if p["at"] else [])
+        d = {"name": p["name"], "lat": p["lat"], "lon": p["lon"], "asked_at": iso(now), "radar_time": iso(times[-1]),
+             "title": f["title"], "detail": f["detail"], "chance_1h": None if f["p60"] is None else round(f["p60"], 3),
+             "now": None, "start": None, "stop": None, **{k: v for k, v in (f["say"] or {}).items()},
+             "later": [{"from": iso(s["time"]), "to": iso(s["end"]), "chance": round(s["p"], 3)} for s in f["slots"]],
+             "gauge": f["gauge"] and {k: f["gauge"][k] for k in ("name", "km", "m10", "h1")}, "gauge_time": gt and iso(gt)}
+        if p["at"]:
+            d["target"] = {"time": iso(p["at"]), "chance": None if f["asked"][0] is None else round(f["asked"][0], 3)}
+        out.append(d)
+    return out
+
+
+def text(d):
+    pc, hm = (lambda v: f"{v:.0%}"), (lambda s: s[11:16])
+    rows = [f"【{d['name']}】{d['title']}"]
+    if d["chance_1h"] is None:
+        return "\n".join(rows + [d["detail"]])
+    rows += [f"現在：{d['now']}", f"開始：{d['start']}"] + ([f"停止：{d['stop']}"] if d["stop"] else [])
+    rows.append(f"一小時內下雨機率：{pc(d['chance_1h'])}")
+    if d["later"]:
+        rows.append("之後每半小時的機率：" + "、".join(f"{hm(s['from'])}～{hm(s['to'])} {pc(s['chance'])}" for s in d["later"]))
+    if "target" in d:
+        t = d["target"]
+        rows.append(f"{hm(t['time'])} 前後半小時的機率：" + ("超過三小時，雷達推不到，請改查氣象署一般預報" if t["chance"] is None else pc(t["chance"])))
+    rows.append(d["detail"])
+    g = d["gauge"]
+    rows.append(f"資料：雷達 {hm(d['radar_time'])}" + (f"；雨量站 {hm(d['gauge_time'])}（{g['name']}，{g['km']} 公里，過去 10 分鐘 {g['m10']} mm、1 小時 {g['h1']} mm）" if g else "；附近沒有雨量站，比較不準"))
+    return "\n".join(rows)
+
+
+def check(client):
+    """每筆預測找最近的雨量站 (5 公里內)，看接下來一小時量到多少。"""
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            log = [json.loads(line) for line in f if line.strip()]
+    except OSError:
+        sys.exit("還沒有查詢紀錄。先查幾次，過一小時再來對答案。")
+    old = datetime.now(cwa.TZ) - timedelta(minutes=80)
+    todo = {}
+    for d in log:
+        t = datetime.fromisoformat(d["asked_at"])
+        if d.get("chance_1h") is not None and old - timedelta(days=9) < t < old:
+            t += timedelta(minutes=5)                          # 取最近的整 10 分
+            todo[t - timedelta(minutes=t.minute % 10), d["lat"], d["lon"]] = d
+    if not todo:
+        sys.exit("還沒有可以對答案的紀錄：查詢後要等 80 分鐘，而且只能查最近 9 天。")
+    hours = sorted({k[0] for k in todo})[-150:]                # 每個時刻約 2.5 MB
+
+    def get(t):
+        try:
+            return t, client.rain_at(t + timedelta(hours=1))
+        except cwa.CwaError:
+            return t, {}
+    with ThreadPoolExecutor(6) as pool:
+        truth = dict(pool.map(get, hours))
+    pairs = []
+    for (t, lat, lon), d in todo.items():
+        near = [(float(np.hypot((v[0] - lon) * 101.5, (v[1] - lat) * 110.9)), v[3]) for v in truth.get(t, {}).values()]
+        if near and min(near)[0] <= 5:
+            pairs.append((d["chance_1h"], min(near)[1] >= ground.WET_MM))
+    if not pairs:
+        sys.exit("查過的地點 5 公里內沒有雨量站，沒辦法對答案。")
+    p, y = np.array([a for a, _ in pairs]), np.array([b for _, b in pairs])
+    print(f"{len(pairs)} 筆可以對答案，其中 {y.sum()} 筆一小時內真的下雨（雨量站量到 0.5 mm 以上）。")
+    for a, b, name in ((0, .1, "0～10%"), (.1, .3, "10～30%"), (.3, .5, "30～50%"), (.5, 1.01, "50% 以上")):
+        q = (p >= a) & (p < b)
+        if q.any():
+            print(f"  當時說 {name}：{q.sum()} 筆，平均說 {p[q].mean():.0%}，真的下 {y[q].mean():.0%}")
+    if len(pairs) < 100 or y.sum() < 10:
+        print("筆數還少，先別急著下結論。")
+
+
+def main():
+    for s in (sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("places", nargs="*", metavar="緯度,經度[,名稱][@時:分]")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    a = ap.parse_args()
+    client = Public(os.path.join(tempfile.gettempdir(), "WingLightRain_public"))
+    now = datetime.now(cwa.TZ)
+    try:
+        if a.check:
+            return check(client)
+        if not a.places:
+            ap.error("請給地點，例如 24.75,121.75")
+        out = look([place(p, now) for p in a.places], now, client)
+        client.prune()
+    except cwa.CwaError as e:
+        sys.exit(str(e))
+    if not a.no_log:
+        try:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in out)
+        except OSError:
+            pass                                               # 資料夾不能寫，不影響查詢
+    print(json.dumps(out, ensure_ascii=False, indent=1) if a.json else "\n\n".join(text(d) for d in out))
+
+
+if __name__ == "__main__":
+    main()

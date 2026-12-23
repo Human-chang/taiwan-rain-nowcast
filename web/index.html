@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>下雨預測</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="sidebar">
+  <div class="brand"><img src="icon.svg" alt="" width="22" height="22"><b>下雨預測</b></div>
+  <button id="locate" class="btn wide"><i class="ic" data-i="pin"></i>偵測目前位置</button>
+  <h2 class="overline">我的位置</h2>
+  <div id="places"></div>
+  <p id="places-empty" class="hint">還沒有儲存位置。點地圖選一個地方，再按右邊的「儲存位置」。</p>
+  <div class="grow"></div>
+  <button id="refresh" class="side"><i class="ic" data-i="refresh"></i>重新整理</button>
+  <button id="theme" class="side"><i class="ic" data-i="sun"></i><span>淺色</span></button>
+  <button id="key" class="side" hidden><i class="ic" data-i="bolt"></i>更換授權碼</button>
+  <button id="about" class="side"><i class="ic" data-i="info"></i>資料來源與限制</button>
+</aside>
+
+<main>
+  <div id="map-wrap">
+    <div id="map" aria-label="雷達回波地圖，點一下選擇要預測的位置"></div>
+    <div id="stamp" class="float"><b id="stamp-time">--:--</b><span id="stamp-kind">讀取中</span></div>
+    <div id="legend" class="float">
+      <div class="legend-title">回波強度（dBZ）</div>
+      <canvas id="scale" width="260" height="8"></canvas>
+      <div class="legend-ticks"><span style="left:0">0</span><span style="left:30.3%">20</span><span style="left:45.5%">30</span><span style="left:60.6%">40</span><span style="left:75.8%">50</span><span style="left:98.5%">65</span></div>
+      <div class="legend-ticks words"><span style="left:12%">很弱</span><span style="left:38%">小雨</span><span style="left:53%">中等</span><span style="left:79%">雨勢大</span></div>
+      <div class="legend-title">顏色是上空的雨，不一定會落到地面。</div>
+      <label class="row"><span>回波濃淡</span><input id="opacity" type="range" min="20" max="100" step="5"></label>
+      <label class="row"><input id="arrows" type="checkbox"><span>顯示雲的移動箭頭（每小時公里）</span></label>
+    </div>
+  </div>
+  <footer id="player">
+    <button id="prev" class="btn icon" title="上一張（←）" aria-label="上一張"><i class="ic flip" data-i="play"></i></button>
+    <button id="play" class="btn" title="播放或暫停（空白鍵）"><i class="ic" data-i="play"></i><span>播放</span></button>
+    <button id="next" class="btn icon" title="下一張（→）" aria-label="下一張"><i class="ic" data-i="play"></i></button>
+    <div id="timeline" role="group" aria-label="時間軸"></div>
+    <div id="status" class="caption"></div>
+  </footer>
+</main>
+
+<section id="inspector">
+  <div class="card" id="card-forecast">
+    <div class="place-head">
+      <div>
+        <div id="place-name" class="card-title">還沒選位置</div>
+        <div id="place-coord" class="mono"></div>
+      </div>
+    </div>
+    <h1 id="headline">點地圖選一個位置</h1>
+    <p id="detail">也可以按左上角「偵測目前位置」。</p>
+    <div id="forecast-body" hidden>
+      <table class="kv" id="say">
+        <tr><td>現在</td><td id="say-now"></td></tr>
+        <tr><td>開始</td><td id="say-start"></td></tr>
+        <tr id="row-stop"><td>停止</td><td id="say-stop"></td></tr>
+      </table>
+      <div class="p60"><span>一小時內地面下雨機率</span><b id="p60"></b></div>
+      <div class="caption">雨雲到上空的機率（每 5 分鐘）</div>
+      <div id="chart"></div>
+      <details><summary>看數字</summary><table id="chart-table"></table></details>
+      <div id="later">
+        <div class="caption">一小時後的地面下雨機率（每 30 分鐘）</div>
+        <div id="slots"></div>
+      </div>
+    </div>
+    <div class="buttons" id="place-buttons" hidden>
+      <button id="save" class="btn"><i class="ic" data-i="plus"></i>儲存位置</button>
+      <button id="rename" class="btn">改名</button>
+      <button id="remove" class="btn"><i class="ic" data-i="trash"></i>刪除</button>
+    </div>
+    <label class="switch" id="alert-row" hidden><span>快下雨時提醒我</span><input id="alert-on" type="checkbox" role="switch"></label>
+  </div>
+  <div class="card" id="card-alert" hidden>
+    <div class="card-title">下雨提醒</div>
+    <p class="caption">沒打開程式時，大約每 15 分鐘檢查一次。</p>
+    <label class="field"><span>機率多少才提醒</span><select id="alert-min"><option value="30">30% 以上</option><option value="50">50% 以上</option><option value="70">70% 以上</option></select></label>
+    <p class="caption">用 2026 年 12 月的冬雨檢驗：選 30%，提醒後一小時內真的下雨的約 4 成；選 50% 約 5 成，但漏掉的更多。</p>
+    <div class="field"><span>提醒的時段</span><span class="hours"><select id="alert-from" aria-label="開始"></select>到<select id="alert-to" aria-label="結束"></select></span></div>
+    <p id="alert-problem" class="caption bad" hidden></p>
+    <div class="buttons" id="alert-buttons"><button id="alert-fix" class="btn" hidden>開啟權限</button><button id="alert-test" class="btn">試發一則</button></div>
+    <p id="alert-last" class="caption"></p>
+  </div>
+  <div class="card" id="card-motion" hidden>
+    <div class="card-title">雲的移動</div>
+    <div class="motion"><svg id="motion-arrow" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 21V4M6 10l6-6 6 6"/></svg><span id="motion-text"></span></div>
+    <p id="near-text" class="caption"></p>
+    <p id="path-text" class="caption">地圖上的虛線是雨的來向：圓點現在的雨，會在標示的時間移到你選的位置。</p>
+  </div>
+  <div class="card" id="card-official" hidden>
+    <div class="card-title">地面雨量</div>
+    <p id="gauge-text" class="caption"></p>
+    <table class="kv">
+      <tr id="row-m10"><td>雨量站過去 10 分鐘</td><td id="g-m10"></td></tr>
+      <tr id="row-h1"><td>雨量站過去 1 小時</td><td id="g-h1"></td></tr>
+      <tr class="desktop"><td>氣象署估計，過去 1 小時</td><td id="off-past"></td></tr>
+      <tr class="desktop"><td>氣象署預報，未來 1 小時</td><td id="off-next"></td></tr>
+    </table>
+    <p id="off-time" class="caption"></p>
+  </div>
+  <div class="card" id="card-legend"></div>
+</section>
+
+<dialog id="dialog">
+  <form method="dialog">
+    <div class="card-title" id="dlg-title"></div>
+    <div id="dlg-body"></div>
+    <input id="dlg-input" type="text" autocomplete="off">
+    <div class="buttons end">
+      <button id="dlg-cancel" class="btn" value="cancel" type="button">取消</button>
+      <button id="dlg-ok" class="btn" value="ok">確定</button>
+    </div>
+  </form>
+</dialog>
+<div id="tip" hidden></div>
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
