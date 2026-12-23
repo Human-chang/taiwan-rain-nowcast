@@ -83,6 +83,7 @@ python assistant/rain.py 24.75,121.75,A工地              # 一個地點
 python assistant/rain.py 24.75,121.75,A工地@14:30        # 另外問 14:30 前後半小時
 python assistant/rain.py --json 24.75,121.75             # 給程式讀的固定格式
 python assistant/rain.py --check                         # 拿以前的預測跟雨量站對答案
+python assistant/rain.py --log 檔案 24.75,121.75         # 紀錄存到別的地方，--check 也要加
 ```
 
 `--json` 的欄位是固定的，可以拿去接其他助理或程式，[說明在這裡](assistant/SKILL.md#json-格式--json第-1-版)。

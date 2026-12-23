@@ -239,9 +239,9 @@ class Outlook(unittest.TestCase):
 class AssistantJson(unittest.TestCase):
     """--json 的欄位是對外的約定。這裡失敗時，不要改測試了事：先看 SKILL.md 的規則。"""
     KEYS = {"format": int, "name": str, "lat": float, "lon": float, "asked_at": str, "radar_time": str, "status": str, "raining": str,
-            "chance_1h": float, "start_time": dict, "stop_time": dict, "sees_until": str, "title": str, "detail": str, "now": str,
+            "chance_1h": float, "chance_1h_time": dict, "start_time": dict, "stop_time": dict, "sees_until": str, "title": str, "detail": str, "now": str,
             "start": str, "stop": str, "later": list, "gauge": dict, "gauge_time": str, "target": dict}
-    NEVER_NULL = {"format", "name", "lat", "lon", "asked_at", "radar_time", "status", "title", "detail", "later"}
+    NEVER_NULL = {"format", "name", "lat", "lon", "asked_at", "radar_time", "status", "chance_1h_time", "title", "detail", "later"}
 
     @classmethod
     def setUpClass(cls):
@@ -276,6 +276,8 @@ class AssistantJson(unittest.TestCase):
         self.assertEqual(d["format"], 1)
         self.assertIn(d["status"], ("raining", "soon", "later", "unlikely", "unknown"))
         self.assertIn(d["raining"], ("yes", "maybe", "no", None))
+        a, b = (datetime.fromisoformat(d["chance_1h_time"][k]) for k in ("from", "to"))
+        self.assertEqual((a, b - a), (datetime.fromisoformat(d["asked_at"]), timedelta(hours=1)))
         for v in [d["start_time"], d["stop_time"]] + d["later"]:
             if v:
                 self.assertLessEqual(datetime.fromisoformat(v["from"]), datetime.fromisoformat(v["to"]))
@@ -293,6 +295,41 @@ class AssistantJson(unittest.TestCase):
         d = self.out[1]
         self.assertEqual(d["status"], "unknown")
         self.assertTrue(all(d[k] is None for k in ("raining", "chance_1h", "start_time", "stop_time", "sees_until")))
+
+    def run_main(self, *args, client=None):
+        """跑一次指令，回傳 (stdout, stderr)。"""
+        out, err = (io.TextIOWrapper(io.BytesIO(), encoding="utf-8") for _ in range(2))
+        with (mock.patch.object(sys, "argv", ["rain.py", *args]), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err),
+              mock.patch.object(self.rain, "Public", lambda _: client or mock.Mock()), mock.patch.object(self.rain, "look", lambda *_: self.out[:1])):
+            self.rain.main()
+        return [(f.seek(0), f.read())[1] for f in (out, err)]
+
+    def test_text_says_which_hour(self):
+        self.assertIn("一小時內下雨機率（09:00～10:00）：", self.rain.text(self.out[0]))
+
+    def test_log_somewhere_else(self):
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, "會保留的資料夾", "a.jsonl")
+        with mock.patch.object(self.rain, "LOG", os.path.join(folder, "rain_log.jsonl")):
+            self.run_main("24.0,121.0", "--log", path)
+            self.assertFalse(os.path.exists(self.rain.LOG))                # 指定了位置，就不寫在程式資料夾
+            self.run_main("24.0,121.0", "--log", path)
+            self.run_main("24.0,121.0", "--log", folder)                   # 給資料夾也可以
+            self.assertTrue(os.path.exists(self.rain.LOG))
+            _, err = self.run_main("24.0,121.0", "--log", os.path.join(path, "b.jsonl"))
+            self.assertIn("沒有記下來", err)                                # 存不進去要說，但查詢照樣成功
+            with self.assertRaisesRegex(SystemExit, "還沒有查詢紀錄.*none.jsonl"):
+                self.run_main("--check", "--log", os.path.join(folder, "none.jsonl"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual([json.loads(line)["name"] for line in f], ["甲", "甲"])
+
+    def test_check_reads_that_log(self):
+        path = os.path.join(tempfile.mkdtemp(), "a.jsonl")
+        t = datetime.now(cwa.TZ) - timedelta(hours=3)
+        old = {"asked_at": t.isoformat(timespec="minutes"), "lat": 24.0, "lon": 121.0, "chance_1h": 0.6}       # 舊版的紀錄也要能讀
+        self.assertTrue(self.rain.save([old, {**self.out[0], "asked_at": (t - timedelta(hours=1)).isoformat(timespec="minutes")}], path))
+        client = mock.Mock(rain_at=lambda _: {"站": (121.0, 24.0, 0.5, 2.0)})
+        self.assertIn("2 筆可以對答案，其中 2 筆", self.run_main("--check", "--log", path, client=client)[0])
 
     def test_example_in_manual(self):
         with open(os.path.join(ROOT, "assistant", "SKILL.md"), encoding="utf-8") as f:

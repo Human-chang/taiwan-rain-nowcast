@@ -5,6 +5,7 @@
     python rain.py 24.75,121.75,A工地@14:30           另外問 14:30 前後半小時的機率 (三小時內)
     python rain.py --json 24.75,121.75                給程式讀的格式
     python rain.py --check                            拿以前的預測跟雨量站對答案
+    python rain.py --log 檔案 …                       紀錄改存到別的地方，--check 也要加同樣的 --log
 
 需要 Python 3.11 以上和 numpy。每次查詢會記在 rain_log.jsonl (只存在這台電腦)，不想記就加 --no-log。
 """
@@ -86,6 +87,7 @@ def look(places, now, client):
         w = f.get("times") or {"status": "unknown", "raining": None, "start": None, "stop": None, "sees_until": None}
         d = {"format": FORMAT, "name": p["name"], "lat": p["lat"], "lon": p["lon"], "asked_at": iso(now), "radar_time": iso(times[-1]),
              "status": w["status"], "raining": w["raining"], "chance_1h": None if f["p60"] is None else round(f["p60"], 3),
+             "chance_1h_time": span((now, now + timedelta(hours=1))),
              "start_time": span(w["start"]), "stop_time": span(w["stop"]), "sees_until": w["sees_until"] and iso(w["sees_until"]),
              "title": f["title"], "detail": f["detail"], **(f["say"] or {"now": None, "start": None, "stop": None}),
              "later": [{"from": iso(s["time"]), "to": iso(s["end"]), "chance": round(s["p"], 3)} for s in f["slots"]],
@@ -102,7 +104,7 @@ def text(d):
     if d["chance_1h"] is None:
         return "\n".join(rows + [d["detail"]])
     rows += [f"現在：{d['now']}", f"開始：{d['start']}"] + ([f"停止：{d['stop']}"] if d["stop"] else [])
-    rows.append(f"一小時內下雨機率：{pc(d['chance_1h'])}")
+    rows.append(f"一小時內下雨機率（{hm(d['chance_1h_time']['from'])}～{hm(d['chance_1h_time']['to'])}）：{pc(d['chance_1h'])}")
     if d["later"]:
         rows.append("之後每半小時的機率：" + "、".join(f"{hm(s['from'])}～{hm(s['to'])} {pc(s['chance'])}" for s in d["later"]))
     if "target" in d:
@@ -114,13 +116,13 @@ def text(d):
     return "\n".join(rows)
 
 
-def check(client):
+def check(client, path):
     """每筆預測找最近的雨量站 (5 公里內)，看接下來一小時量到多少。"""
     try:
-        with open(LOG, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             log = [json.loads(line) for line in f if line.strip()]
     except OSError:
-        sys.exit("還沒有查詢紀錄。先查幾次，過一小時再來對答案。")
+        sys.exit(f"還沒有查詢紀錄（找的是 {path}）。先查幾次，過 80 分鐘再來對答案。")
     old = datetime.now(cwa.TZ) - timedelta(minutes=80)
     todo = {}
     for d in log:
@@ -156,32 +158,42 @@ def check(client):
         print("筆數還少，先別急著下結論。")
 
 
+def save(out, path):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in out)
+        return True
+    except OSError:
+        return False
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("places", nargs="*", metavar="緯度,經度[,名稱][@時:分]")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--log", metavar="檔案")
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
+    log = os.path.expanduser(a.log or LOG)
+    if os.path.isdir(log):
+        log = os.path.join(log, os.path.basename(LOG))
     client = Public(os.path.join(tempfile.gettempdir(), "WingLightRain_public"))
     now = datetime.now(cwa.TZ)
     try:
         if a.check:
-            return check(client)
+            return check(client, log)
         if not a.places:
             ap.error("請給地點，例如 24.75,121.75")
         out = look([place(p, now) for p in a.places], now, client)
         client.prune()
     except cwa.CwaError as e:
         sys.exit(str(e))
-    if not a.no_log:
-        try:
-            with open(LOG, "a", encoding="utf-8") as f:
-                f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in out)
-        except OSError:
-            pass                                               # 資料夾不能寫，不影響查詢
+    if not a.no_log and not save(out, log) and a.log:          # 查詢結果照樣給；沒指定位置時不用提
+        print(f"紀錄存不進 {log}，這次沒有記下來。", file=sys.stderr)
     print(json.dumps(out, ensure_ascii=False, indent=1) if a.json else "\n\n".join(text(d) for d in out))
 
 
