@@ -358,8 +358,11 @@ class BadNetwork(unittest.TestCase):
 
             def do_GET(self):
                 test.asked.append(self.path)
-                status, body, how = test.reply(self.path, len(test.asked))
+                test.want = self.headers["Range"]
+                status, body, how, *more = test.reply(self.path, len(test.asked))
                 self.send_response(status)
+                for k, v in (more[0] if more else {}).items():
+                    self.send_header(k, v)
                 self.send_header("Connection", "close")
                 if how == "no-end":                              # 分段傳送，但沒有最後的結束記號
                     self.send_header("Transfer-Encoding", "chunked")
@@ -401,6 +404,41 @@ class BadNetwork(unittest.TestCase):
         self.reply = lambda path, n: (206, b"12345", 5)
         with self.assertRaisesRegex(cwa.CwaError, "不完整"):
             self.client.fetch("a.xml", 0, 9)
+        self.assertEqual(len(self.asked), 4)                             # 收到一點之後，連續三次沒進展
+
+    def cutter(self, files, most, tag='"a"'):
+        """像氣象署的伺服器，但每次最多只傳 most 個字就斷線。"""
+        def reply(path, n):
+            body = files(n) if callable(files) else files
+            if not self.want:
+                return 200, body[:most], len(body) - len(body[:most]), {"ETag": tag}
+            a, b = (int(v) for v in self.want[6:].split("-"))
+            part = body[a:b + 1]
+            return (206, part[:most], len(part) - len(part[:most]), {"Content-Range": f"bytes {a}-{a + len(part) - 1}/{len(body)}"}) if part else (416, b"", 0)
+        self.reply = reply
+
+    def test_cut_piece_continues(self):
+        body = bytes(range(256)) * 20
+        self.cutter(body, 700)
+        self.assertEqual(self.client.fetch("a.xml", 100, 4999), body[100:5000])                 # 4900 個字，每次 700
+        self.assertEqual(len(self.asked), 7)
+
+    def test_cut_file_continues(self):
+        body = b'{"a":"' + b"0123456789" * 50 + b'"}'
+        self.cutter(body, 100)
+        self.assertEqual(self.client.fetch("a.json"), body)
+        self.assertEqual(len(self.asked), 6)
+
+    def test_never_joins_two_places(self):
+        self.reply = lambda path, n: (206, b"abcde", 5, {"Content-Range": "bytes 0-9/99"})     # 不管要哪一段都給開頭
+        with self.assertRaisesRegex(cwa.CwaError, "a.xml 收到 5／10 位元組"):
+            self.client.fetch("a.xml", 0, 9)
+        self.assertEqual(len(self.asked), 4)                             # 收到一點之後，連續三次沒進展
+
+    def test_never_joins_without_etag(self):
+        self.cutter(b'{"a":"' + b"0" * 300 + b'"}', 100, tag="")
+        with self.assertRaisesRegex(cwa.CwaError, "不完整"):
+            self.client.fetch("a.json")
         self.assertEqual(len(self.asked), 3)
 
     def test_range_ignored(self):

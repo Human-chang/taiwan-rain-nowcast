@@ -61,18 +61,29 @@ def look(places, now, client):
         raise cwa.CwaError("氣象署最近沒有雷達資料，暫時無法預測。")
     ys = [int(round(float(grid.to_cell(p["lon"], p["lat"])[1]))) for p in places]
     y0, y1 = max(min(ys) - ROWS, 0), min(max(ys) + ROWS + 1, grid.NY)
+
+    def frame(t):
+        try:
+            return client.band(t, y0, y1)
+        except cwa.CwaError as e:
+            return e
     with ThreadPoolExecutor(7) as pool:
         g = pool.submit(client.gauges)
-        got = dict(zip(times, pool.map(lambda t: client.band(t, y0, y1), times)))
+        got = dict(zip(times, pool.map(frame, times)))
         try:
             gt, rows = g.result()
         except cwa.CwaError:
             gt, rows = None, []
+    lost = [f for f in got.values() if isinstance(f, cwa.CwaError)]
+    got = {t: f for t, f in got.items() if not isinstance(f, cwa.CwaError)}
+    if not got:
+        raise lost[0]
+    times = sorted(got)                           # 少一兩張還能算；最新那張抓不到就用前一張，radar_time 會照實寫
     run = [times[-1]]
     while len(run) < 5 and run[0] - cwa.STEP in got:
         run.insert(0, run[0] - cwa.STEP)
     if len(run) < 3:
-        raise cwa.CwaError("最近的雷達圖有缺漏，暫時無法預測，過 10 分鐘再試。")
+        raise lost[0] if lost else cwa.CwaError("最近的雷達圖有缺漏，暫時無法預測，過 10 分鐘再試。")
     clean = {t: nowcast.clean(f) for t, f in got.items()}
     motion = nowcast.estimate_motion([got[t] for t in run])
     echo = point.Echo(clean[times[-1]], got[times[-1]])

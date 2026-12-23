@@ -22,6 +22,8 @@ BUCKET = f"https://{HOST}/"
 CODIS_HOST = "codis.cwa.gov.tw"
 CODIS = f"https://{CODIS_HOST}/api/"
 WIDTH = 11
+PIECE = 256 * 1024       # 斷過一次之後，每次只要這麼多位元組
+PATIENCE = 90            # 一個檔案斷斷續續時，最多接著抓幾秒
 
 
 def whole(data, path, first, last):
@@ -38,6 +40,19 @@ def whole(data, path, first, last):
     return bool(end) and re.search(rb"<" + end[1] + rb"[\s>]", data[:500]) is not None
 
 
+def read(r):
+    """收到多少算多少。一小塊一小塊讀，斷線時前面收到的才不會不見；有些代理伺服器不送結束記號，內容其實是完整的。"""
+    out = []
+    try:
+        while part := r.read(16384):
+            out.append(part)
+    except http.client.IncompleteRead as e:
+        out.append(e.partial)
+    except (http.client.HTTPException, OSError):
+        pass
+    return b"".join(out)
+
+
 class Public(cwa.Client):
     def __init__(self, cache_dir):
         super().__init__(None, cache_dir)
@@ -45,10 +60,7 @@ class Public(cwa.Client):
 
     def fetch(self, path, first=None, last=None):
         """抓一個公開檔案，或其中 first～last 的位元組。"""
-        if first is None:
-            return self.load(BUCKET + path, "氣象署的公開資料", HOST, lambda d: whole(d, path, None, None))
-        return self.load(BUCKET + path, "氣象署的公開資料", HOST, lambda d: whole(d, path, first, last), head={"Range": f"bytes={first}-{last}"},
-                         cut=slice(first, last + 1))
+        return self.load(BUCKET + path, "氣象署的公開資料", HOST, lambda d: whole(d, path, first, last), first=first, last=last)
 
     def codis(self, path, **form):
         """氣象署 CODiS 網站查詢用的介面 (https://codis.cwa.gov.tw)，不是正式公開的 API，格式可能會改。"""
@@ -59,35 +71,60 @@ class Public(cwa.Client):
                 return False
         return json.loads(self.load(CODIS + path, "氣象署 CODiS ", CODIS_HOST, ok, body=urllib.parse.urlencode(form).encode() if form else None))
 
-    def load(self, url, source, host, ok, body=None, head=None, cut=None):
-        """只會回傳完整的內容 (ok 說了算)，斷在一半的會重抓。cut：要的是一段，但伺服器給了整個檔案時怎麼切。"""
-        head = {"User-Agent": "Mozilla/5.0", **(head or {})}
-        began, reached = time.monotonic(), False
-        for wait in (1, 2, None):
+    def load(self, url, source, host, ok, body=None, first=None, last=None):
+        """只會回傳完整的內容 (ok 說了算)。傳到一半斷線就從斷的地方接著抓，而且改成一次只要一小段。"""
+        began, reached, stuck, why = time.monotonic(), False, 0, ""
+        got, tag, piece = b"", None, None
+        size = last - first + 1 if first is not None else None
+        name = "雷達圖清單" if "?list-type" in url else url.rsplit("/", 1)[1]
+        while True:
+            head, at = {"User-Agent": "Mozilla/5.0"}, (first or 0) + len(got)
+            if first is not None:
+                head["Range"] = f"bytes={at}-{min(last, at + piece - 1) if piece else last}"
+            elif piece and tag:                                  # 檔案換新的時候，If-Range 會讓伺服器改給整個新檔
+                head.update({"Range": f"bytes={at}-{at + piece - 1}", "If-Range": tag})
+            before = len(got)
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=head), timeout=45, context=self._ctx) as r:
                     reached = True
-                    try:
-                        data = r.read()
-                    except http.client.IncompleteRead as e:      # 有些代理伺服器不送結束記號，內容其實是完整的
-                        data = e.partial
-                    if cut and r.status == 200:                  # 不理會 Range，整個檔案都給了
-                        data = data[cut]
-                if ok(data):
-                    self.received += len(data)
-                    return data
-                why = "下載的內容不完整"
+                    new = read(r)
+                    if r.status == 206:
+                        here = re.match(r"bytes (\d+)-", r.headers.get("Content-Range") or "")
+                        if here and int(here[1]) == at or not here and not got:      # 位置不對的不能接
+                            got += new
+                    elif first is not None:                      # 不理會 Range，整個檔案都給了
+                        got = max(got, new[first:last + 1], key=len)
+                    else:
+                        got, tag = new, r.headers.get("ETag") or ""
+                        if body or not tag.startswith('"'):
+                            tag = None                           # 沒辦法確定下次拿到的是同一份，不能接著抓
+                if size and len(got) > size:                     # 給的比要的多，位置不可信
+                    got = b""
+                if ok(got):
+                    self.received += len(got)
+                    return got
+                why = f"下載的內容不完整：{name} 收到 {len(got):,}" + (f"／{size:,}" if size else "") + " 位元組"
+                piece = PIECE
             except urllib.error.HTTPError as e:
                 reached, why = True, f"HTTP {e.code}"
                 if e.code == 403:
                     why += f"，可能是這個環境不准連到 {host}"
-                if e.code < 500 and e.code != 429:
+                if e.code == 416:                                # 已經到檔案結尾，內容卻不對：從頭來
+                    got = b""
+                elif e.code < 500 and e.code != 429:
                     break
             except (urllib.error.URLError, http.client.HTTPException, OSError):
-                why = ""
-            if wait is None or time.monotonic() - began > 20:
-                break
-            time.sleep(wait)
+                why = why if got else ""
+            spent = time.monotonic() - began
+            if size is None and not tag:
+                got = b""
+            if len(got) > before and spent < PATIENCE:           # 有進展就繼續
+                stuck = 0
+            else:
+                stuck += 1
+                if stuck == 3 or spent > (PATIENCE if got else 20):
+                    break
+                time.sleep(stuck)
         error = cwa.CwaError(f"{source}讀不到（{why}）。" if why else f"連不上{source.strip()}（{host}），請檢查網路或允許連到這個網址。")
         error.reached = reached
         raise error
