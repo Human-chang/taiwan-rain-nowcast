@@ -71,13 +71,13 @@ def look(places, now, client):
         g = pool.submit(client.gauges)
         got = dict(zip(times, pool.map(frame, times)))
         try:
-            gt, rows = g.result()
-        except cwa.CwaError:
-            gt, rows = None, []
+            gt, rows, note = *g.result(), None
+        except cwa.CwaError as e:
+            gt, rows, note = None, [], f"{str(e).rstrip('。')}。這次沒有雨量站資料，只用雷達推估，機率比較不準。"
     lost = [f for f in got.values() if isinstance(f, cwa.CwaError)]
     got = {t: f for t, f in got.items() if not isinstance(f, cwa.CwaError)}
-    if not got:
-        raise lost[0]
+    if lost and len(got) < 3:
+        raise cwa.CwaError(f"最近 {len(times)} 張雷達圖有 {len(lost)} 張抓不到。{lost[0]}")
     times = sorted(got)                           # 少一兩張還能算；最新那張抓不到就用前一張，radar_time 會照實寫
     run = [times[-1]]
     while len(run) < 5 and run[0] - cwa.STEP in got:
@@ -104,7 +104,7 @@ def look(places, now, client):
              "start_time": span(w["start"]), "stop_time": span(w["stop"]), "sees_until": w["sees_until"] and iso(w["sees_until"]),
              "title": f["title"], "detail": f["detail"], **(f["say"] or {"now": None, "start": None, "stop": None}),
              "later": [{"from": iso(s["time"]), "to": iso(s["end"]), "chance": round(s["p"], 3)} for s in f["slots"]],
-             "gauge": f["gauge"] and {k: f["gauge"][k] for k in ("name", "km", "m10", "h1")}, "gauge_time": gt and iso(gt)}
+             "gauge": f["gauge"] and {k: f["gauge"][k] for k in ("name", "km", "m10", "h1")}, "gauge_time": gt and iso(gt), "note": note}
         if p["at"]:
             d["target"] = {"time": iso(p["at"]), "chance": None if f["asked"][0] is None else round(f["asked"][0], 3)}
         out.append(d)
@@ -114,8 +114,9 @@ def look(places, now, client):
 def text(d):
     pc, hm = (lambda v: f"{v:.0%}"), (lambda s: s[11:16])
     rows = [f"【{d['name']}】{d['title']}"]
+    note = ["注意：" + d["note"]] if d["note"] else []
     if d["chance_1h"] is None:
-        return "\n".join(rows + [d["detail"]])
+        return "\n".join(rows + [d["detail"]] + note)
     rows += [f"現在：{d['now']}", f"開始：{d['start']}"] + ([f"停止：{d['stop']}"] if d["stop"] else [])
     rows.append(f"一小時內下雨機率（{hm(d['chance_1h_time']['from'])}～{hm(d['chance_1h_time']['to'])}）：{pc(d['chance_1h'])}")
     if d["later"]:
@@ -125,8 +126,8 @@ def text(d):
         rows.append(f"{hm(t['time'])} 前後半小時的機率：" + ("超過三小時，雷達推不到，請改查氣象署一般預報" if t["chance"] is None else pc(t["chance"])))
     rows.append(d["detail"])
     g = d["gauge"]
-    rows.append(f"資料：雷達 {hm(d['radar_time'])}" + (f"；雨量站 {hm(d['gauge_time'])}（{g['name']}，{g['km']} 公里，過去 10 分鐘 {g['m10']} mm、1 小時 {g['h1']} mm）" if g else "；附近沒有雨量站，比較不準"))
-    return "\n".join(rows)
+    rows.append(f"資料：雷達 {hm(d['radar_time'])}" + (f"；雨量站 {hm(d['gauge_time'])}（{g['name']}，{g['km']} 公里，過去 10 分鐘 {g['m10']} mm、1 小時 {g['h1']} mm）" if g else "" if d["note"] else "；附近沒有雨量站，比較不準"))
+    return "\n".join(rows + note)
 
 
 def check(client, path):

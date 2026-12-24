@@ -23,6 +23,7 @@ CODIS_HOST = "codis.cwa.gov.tw"
 CODIS = f"https://{CODIS_HOST}/api/"
 WIDTH = 11
 PIECE = 256 * 1024       # 斷過一次之後，每次只要這麼多位元組
+EXTRA = 64 * 1024        # 每次多要這麼多位元組
 PATIENCE = 90            # 一個檔案斷斷續續時，最多接著抓幾秒
 
 
@@ -40,22 +41,43 @@ def whole(data, path, first, last):
     return bool(end) and re.search(rb"<" + end[1] + rb"[\s>]", data[:500]) is not None
 
 
-def read(r):
-    """收到多少算多少。一小塊一小塊讀，斷線時前面收到的才不會不見；有些代理伺服器不送結束記號，內容其實是完整的。"""
-    out = []
+def read(r, most=None):
+    """收到多少算多少，夠 most 個位元組就停。回傳 (內容, 斷線的原因)。
+
+    用 read1：read 遇到斷線會把斷掉的那一小塊丟掉。有些代理伺服器不送結束記號，這時內容其實是完整的。
+    """
+    out, n = [], 0
     try:
-        while part := r.read(16384):
+        while (most is None or n < most) and (part := r.read1(65536)):
             out.append(part)
-    except http.client.IncompleteRead as e:
-        out.append(e.partial)
-    except (http.client.HTTPException, OSError):
-        pass
-    return b"".join(out)
+            n += len(part)
+    except (http.client.HTTPException, OSError) as e:
+        return b"".join(out)[:most], type(e).__name__
+    return b"".join(out)[:most], ""
+
+
+def _keep(kind):
+    """urllib 一定會送「Connection: close」(傳完就關)。有些代理伺服器會關得太快，最後一小段來不及送出，所以改成不要求關閉。"""
+    class Kept(kind):
+        def request(self, method, url, body=None, headers={}, **more):
+            super().request(method, url, body, {**headers, "Connection": "keep-alive"}, **more)
+    return Kept
+
+
+class _Http(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_keep(http.client.HTTPConnection), req)
+
+
+class _Https(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_keep(http.client.HTTPSConnection), req, context=self._context)
 
 
 class Public(cwa.Client):
     def __init__(self, cache_dir):
         super().__init__(None, cache_dir)
+        self._open = urllib.request.build_opener(_Http, _Https(context=self._ctx)).open      # 一樣會用系統設定的代理伺服器
         self.received = 0
 
     def fetch(self, path, first=None, last=None):
@@ -72,59 +94,63 @@ class Public(cwa.Client):
         return json.loads(self.load(CODIS + path, "氣象署 CODiS ", CODIS_HOST, ok, body=urllib.parse.urlencode(form).encode() if form else None))
 
     def load(self, url, source, host, ok, body=None, first=None, last=None):
-        """只會回傳完整的內容 (ok 說了算)。傳到一半斷線就從斷的地方接著抓，而且改成一次只要一小段。"""
-        began, reached, stuck, why = time.monotonic(), False, 0, ""
-        got, tag, piece = b"", None, None
+        """只會回傳完整的內容 (ok 說了算)。傳到一半斷線就從斷的地方接著抓，而且改成一次只要一小段。
+
+        要一段時會多要一點再丟掉：有些代理伺服器每次都漏掉回應的最後幾千個位元組，剛好要到底就永遠收不齊。
+        """
+        began, reached, stuck, tries = time.monotonic(), False, 0, 0
+        got, tag, piece, why = b"", None, None, ""
         size = last - first + 1 if first is not None else None
         name = "雷達圖清單" if "?list-type" in url else url.rsplit("/", 1)[1]
         while True:
             head, at = {"User-Agent": "Mozilla/5.0"}, (first or 0) + len(got)
-            if first is not None:
-                head["Range"] = f"bytes={at}-{min(last, at + piece - 1) if piece else last}"
+            end = min(last, at + piece - 1) if size and piece else last
+            if size:
+                head["Range"] = f"bytes={at}-{end + min(EXTRA, piece or EXTRA)}"
             elif piece and tag:                                  # 檔案換新的時候，If-Range 會讓伺服器改給整個新檔
                 head.update({"Range": f"bytes={at}-{at + piece - 1}", "If-Range": tag})
-            before = len(got)
+            before, tries = len(got), tries + 1
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=head), timeout=45, context=self._ctx) as r:
+                with self._open(urllib.request.Request(url, data=body, headers=head), timeout=45) as r:
                     reached = True
-                    new = read(r)
                     if r.status == 206:
                         here = re.match(r"bytes (\d+)-", r.headers.get("Content-Range") or "")
+                        new, fault = read(r, size and size - len(got))
                         if here and int(here[1]) == at or not here and not got:      # 位置不對的不能接
                             got += new
-                    elif first is not None:                      # 不理會 Range，整個檔案都給了
-                        got = max(got, new[first:last + 1], key=len)
+                    elif size:                                   # 不理會 Range，整個檔案都給了
+                        new, fault = read(r, last + 1)
+                        got = max(got, new[first:], key=len)
                     else:
-                        got, tag = new, r.headers.get("ETag") or ""
+                        (got, fault), tag = read(r), r.headers.get("ETag") or ""
                         if body or not tag.startswith('"'):
                             tag = None                           # 沒辦法確定下次拿到的是同一份，不能接著抓
-                if size and len(got) > size:                     # 給的比要的多，位置不可信
-                    got = b""
                 if ok(got):
                     self.received += len(got)
                     return got
                 why = f"下載的內容不完整：{name} 收到 {len(got):,}" + (f"／{size:,}" if size else "") + " 位元組"
-                piece = PIECE
             except urllib.error.HTTPError as e:
-                reached, why = True, f"HTTP {e.code}"
+                reached, why, fault = True, f"HTTP {e.code}", ""
                 if e.code == 403:
                     why += f"，可能是這個環境不准連到 {host}"
                 if e.code == 416:                                # 已經到檔案結尾，內容卻不對：從頭來
                     got = b""
                 elif e.code < 500 and e.code != 429:
                     break
-            except (urllib.error.URLError, http.client.HTTPException, OSError):
-                why = why if got else ""
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+                why, fault = why if got else "", type(getattr(e, "reason", e)).__name__
             spent = time.monotonic() - began
             if size is None and not tag:
                 got = b""
             if len(got) > before and spent < PATIENCE:           # 有進展就繼續
-                stuck = 0
-            else:
-                stuck += 1
-                if stuck == 3 or spent > (PATIENCE if got else 20):
+                stuck, piece = 0, min(piece * 2, PIECE) if piece else PIECE
+            else:                                                # 沒進展就再要少一點
+                stuck, piece = stuck + 1, max(piece // 8, 4096) if piece else PIECE
+                if stuck == 4 or spent > (PATIENCE if got else 20):
                     break
-                time.sleep(stuck)
+                time.sleep(min(stuck, 2))
+        if why and reached:
+            why += f"，試了 {tries} 次、{time.monotonic() - began:.0f} 秒" + (f"，{fault}" if fault else "")
         error = cwa.CwaError(f"{source}讀不到（{why}）。" if why else f"連不上{source.strip()}（{host}），請檢查網路或允許連到這個網址。")
         error.reached = reached
         raise error

@@ -240,7 +240,7 @@ class AssistantJson(unittest.TestCase):
     """--json 的欄位是對外的約定。這裡失敗時，不要改測試了事：先看 SKILL.md 的規則。"""
     KEYS = {"format": int, "name": str, "lat": float, "lon": float, "asked_at": str, "radar_time": str, "status": str, "raining": str,
             "chance_1h": float, "chance_1h_time": dict, "start_time": dict, "stop_time": dict, "sees_until": str, "title": str, "detail": str, "now": str,
-            "start": str, "stop": str, "later": list, "gauge": dict, "gauge_time": str, "target": dict}
+            "start": str, "stop": str, "later": list, "gauge": dict, "gauge_time": str, "note": str, "target": dict}
     NEVER_NULL = {"format", "name", "lat", "lon", "asked_at", "radar_time", "status", "chance_1h_time", "title", "detail", "later"}
 
     @classmethod
@@ -262,6 +262,7 @@ class AssistantJson(unittest.TestCase):
             def gauges(self):
                 lon, lat = (a.ravel() for a in np.meshgrid(np.linspace(120.2, 121.8, 10), np.linspace(22.5, 25, 10)))
                 return T0, [{"name": "站", "lon": x, "lat": y, "m10": 0.0, "h1": 0.0} for x, y in zip(lon, lat)]
+        cls.Fake = Fake
         west = float(grid.to_lonlat(250, 440)[0])
         cls.places = [cls.rain.place(s, T0) for s in ("24.0,121.0,甲@10:00", f"24.0,{west:.4f},乙", "24.0,121.0")]
         cls.out = json.loads(json.dumps(cls.rain.look(cls.places, T0, Fake()), ensure_ascii=False))
@@ -295,6 +296,30 @@ class AssistantJson(unittest.TestCase):
         d = self.out[1]
         self.assertEqual(d["status"], "unknown")
         self.assertTrue(all(d[k] is None for k in ("raining", "chance_1h", "start_time", "stop_time", "sees_until")))
+
+    def test_missing_downloads(self):
+        """少一兩張雷達圖照算，雨量站抓不到要說；雷達圖太少就不能回答。"""
+        def look(lost, gauges=True):
+            c = self.Fake()
+            band, times = c.band, c.list_times()
+
+            def bad(*_):
+                raise cwa.CwaError("讀不到（甲檔）。")
+            c.band = lambda t, a, b: bad() if times.index(t) in lost else band(t, a, b)
+            if not gauges:
+                c.gauges = bad
+            return self.rain.look(self.places[:1], T0, c)[0]
+        d = look({5})                                                      # 最新那張抓不到
+        self.assertEqual((d["radar_time"], d["note"]), ("2026-12-23T08:50+08:00", None))
+        d = look((), gauges=False)
+        self.check(d, True)
+        self.assertIn("讀不到（甲檔）。這次沒有雨量站資料", d["note"])
+        self.assertIn("注意：" + d["note"], self.rain.text(d))
+        self.assertNotIn("附近沒有雨量站", self.rain.text(d))
+        with self.assertRaisesRegex(cwa.CwaError, "最近 6 張雷達圖有 4 張抓不到。讀不到（甲檔）"):
+            look({0, 1, 2, 3})
+        with self.assertRaisesRegex(cwa.CwaError, "甲檔"):
+            look({3})                                                      # 剩 5 張，但最新的不連續
 
     def run_main(self, *args, client=None):
         """跑一次指令，回傳 (stdout, stderr)。"""
@@ -358,7 +383,7 @@ class BadNetwork(unittest.TestCase):
 
             def do_GET(self):
                 test.asked.append(self.path)
-                test.want = self.headers["Range"]
+                test.want, test.link = self.headers["Range"], self.headers["Connection"]
                 status, body, how, *more = test.reply(self.path, len(test.asked))
                 self.send_response(status)
                 for k, v in (more[0] if more else {}).items():
@@ -404,7 +429,7 @@ class BadNetwork(unittest.TestCase):
         self.reply = lambda path, n: (206, b"12345", 5)
         with self.assertRaisesRegex(cwa.CwaError, "不完整"):
             self.client.fetch("a.xml", 0, 9)
-        self.assertEqual(len(self.asked), 4)                             # 收到一點之後，連續三次沒進展
+        self.assertEqual(len(self.asked), 5)                             # 收到一點之後，連續四次沒進展
 
     def cutter(self, files, most, tag='"a"'):
         """像氣象署的伺服器，但每次最多只傳 most 個字就斷線。"""
@@ -429,17 +454,37 @@ class BadNetwork(unittest.TestCase):
         self.assertEqual(self.client.fetch("a.json"), body)
         self.assertEqual(len(self.asked), 6)
 
+    def test_tail_always_lost(self):
+        """Muse 實際遇到的：每次回應的最後幾千個字都不見，但很短的回應是好的。"""
+        body = b'{"a":"' + bytes(48 + k * k % 10 for k in range(300_000)) + b'"}'
+
+        def reply(path, n):
+            a, b = (int(v) for v in self.want[6:].split("-")) if self.want else (0, len(body))
+            part = body[a:b + 1]
+            lose = 8695 if len(part) > 4096 else 0
+            return (206 if self.want else 200, part[:max(0, len(part) - lose)], min(lose, len(part)),
+                    {"ETag": '"a"', "Content-Range": f"bytes {a}-{a + len(part) - 1}/{len(body)}"})
+        self.reply = reply
+        self.assertEqual(self.client.fetch("a.xml", 1000, 200_999), body[1000:201_000])
+        self.assertEqual(len(self.asked), 1)                             # 多要的那段剛好拿來漏
+        self.assertEqual(self.client.fetch("a.json"), body)
+
+    def test_does_not_ask_to_close(self):
+        self.reply = lambda path, n: (200, b"{}", 0)
+        self.client.fetch("a.json")
+        self.assertEqual(self.link, "keep-alive")
+
     def test_never_joins_two_places(self):
         self.reply = lambda path, n: (206, b"abcde", 5, {"Content-Range": "bytes 0-9/99"})     # 不管要哪一段都給開頭
         with self.assertRaisesRegex(cwa.CwaError, "a.xml 收到 5／10 位元組"):
             self.client.fetch("a.xml", 0, 9)
-        self.assertEqual(len(self.asked), 4)                             # 收到一點之後，連續三次沒進展
+        self.assertEqual(len(self.asked), 5)                             # 收到一點之後，連續四次沒進展
 
     def test_never_joins_without_etag(self):
         self.cutter(b'{"a":"' + b"0" * 300 + b'"}', 100, tag="")
         with self.assertRaisesRegex(cwa.CwaError, "不完整"):
             self.client.fetch("a.json")
-        self.assertEqual(len(self.asked), 3)
+        self.assertEqual(len(self.asked), 4)
 
     def test_range_ignored(self):
         self.reply = lambda path, n: (200, b"0123456789", 0)
